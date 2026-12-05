@@ -10,7 +10,6 @@
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_ENCODING
 #define MA_NO_FLAC
-#define MA_NO_MP3
 #include "miniaudio.h"
 #endif
 
@@ -18,7 +17,9 @@ namespace Audio {
 
 static bool ok = false;
 static bool muted = false;
-static float crowdLevel = 0.3f;
+static float crowdLevel = 0.06f;
+static float vol[NUM_VOL] = { 1.0f, 1.0f, 1.0f };   // geral, efeitos, torcida
+static bool isCrowd(SoundId id) { return id == SND_CHEER || id == SND_CROWD_LOOP; }
 static float sampleRate = 44100.0f;
 static std::vector<float> buffers[NUM_SND];
 
@@ -70,6 +71,59 @@ static void addTone(Synth& sy, float f, float decay, float amp, float start = 0)
     }
 }
 
+// Passa-faixa de 2 polos (biquad RBJ): usado como formante de vogal
+struct BandPass {
+    float b0, b2, a1, a2, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    BandPass(float f, float q, float sr) {
+        float w = 2 * PI * f / sr, al = std::sin(w) / (2 * q), a0 = 1 + al;
+        b0 = al / a0; b2 = -al / a0; a1 = -2 * std::cos(w) / a0; a2 = (1 - al) / a0;
+    }
+    float run(float x) {
+        float y = b0 * x + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+        return y;
+    }
+};
+
+// Uma pessoa da plateia: pulso vocal (dente de serra) + sopro passando por
+// dois formantes de vogal. Falando: silabas curtas com pausas. Gritando:
+// vogal sustentada que sobe de tom, com vibrato.
+static void addVoice(Synth& sy, float f0, float f1, float f2, float start, float dur, float amp, bool shout) {
+    BandPass F1(f1, 5, sy.sr), F2(f2, 7, sy.sr);
+    const float smooth = 1 - std::exp(-1.0f / (0.03f * sy.sr));
+    float phase = randf(0, 1), env = 0, target = 0, nextSyl = start + randf(0, 0.3f), pitch = 1;
+    float vib = randf(0, 2 * PI);
+    size_t i0 = (size_t)(start * sy.sr), i1 = std::min(sy.s.size(), (size_t)((start + dur) * sy.sr));
+    for (size_t i = i0; i < i1; ++i) {
+        float tt = sy.t(i), local = tt - start;
+        if (shout) {
+            target = clampf(local / 0.15f, 0, 1) * clampf((dur - local) / 0.8f, 0, 1);
+            pitch = 1 + 0.18f * clampf(local / 0.5f, 0, 1) + 0.035f * std::sin(2 * PI * 5.5f * local + vib);
+        } else if (tt >= nextSyl) {
+            target = chance(0.65f) ? randf(0.35f, 1.0f) : 0.0f;
+            nextSyl = tt + randf(0.12f, 0.35f);
+            pitch = randf(0.9f, 1.12f);
+        }
+        env += (target - env) * smooth;
+        phase += f0 * pitch / sy.sr;
+        if (phase >= 1) phase -= 1;
+        float src = (2 * phase - 1) * 0.75f + noise() * 0.25f;
+        sy.s[i] += (F1.run(src) + 0.5f * F2.run(src)) * env * amp;
+    }
+}
+
+// Palmas: estalos curtos de ruido na faixa de 1-3 kHz
+static void addClaps(Synth& sy, float start, float dur, float perSecond, float amp, bool fadeOut) {
+    int n = (int)(dur * perSecond);
+    for (int k = 0; k < n; ++k) {
+        float t0 = start + randf(0, dur);
+        BandPass bp(randf(1100, 2600), 1.4f, sy.sr);
+        float a = amp * randf(0.4f, 1.0f) * (fadeOut ? clampf((start + dur - t0) / (dur * 0.6f), 0, 1) : 1.0f);
+        size_t i0 = (size_t)(t0 * sy.sr), i1 = std::min(sy.s.size(), i0 + (size_t)(0.03f * sy.sr));
+        for (size_t i = i0; i < i1; ++i) sy.s[i] += bp.run(noise()) * std::exp(-(sy.t(i) - t0) * 220) * a;
+    }
+}
+
 static std::vector<float> synth(SoundId id, float sr) {
     switch (id) {
     case SND_PUNCH_HEAD: { Synth s(0.28f, sr); addThump(s, 140, 48, 16, 1.0f); addNoise(s, 0.18f, 55, 0.9f); addNoise(s, 0.5f, 140, 0.5f, 0, true); s.normalize(0.95f); return s.s; }
@@ -94,37 +148,24 @@ static std::vector<float> synth(SoundId id, float sr) {
         addNoise(s, 0.6f, 80, 0.4f, 0, true);
         s.normalize(0.85f); return s.s;
     }
-    case SND_CHEER: {
-        Synth s(2.6f, sr); float y1 = 0, y2 = 0, babble = 0;
-        for (size_t i = 0; i < s.s.size(); ++i) {
-            float tt = s.t(i);
-            float env = clampf(tt / 0.35f, 0, 1) * clampf((2.6f - tt) / 1.4f, 0, 1);
-            float x = noise();
-            y1 += 0.10f * (x - y1); y2 += 0.35f * (x - y2);
-            if (i % 600 == 0) babble = randf(0.6f, 1.0f);
-            s.s[i] = (y1 * 1.2f + (y2 - y1) * 0.5f) * env * babble;
+    case SND_CHEER: {   // "ÔÔÔ!" da plateia + aplausos
+        const float len = 2.6f; Synth s(len, sr);
+        for (int v = 0; v < 34; ++v) {
+            float st = randf(0, 0.35f);
+            addVoice(s, randf(150, 330), randf(450, 800), randf(900, 1400), st, len - st, randf(0.6f, 1.0f), true);
         }
-        for (int v = 0; v < 6; ++v) {   // "vozes" com vibrato
-            float f = randf(260, 520), st = randf(0.1f, 0.6f);
-            for (size_t i = (size_t)(st * sr); i < s.s.size(); ++i) {
-                float tt = s.t(i) - st;
-                float env = clampf(tt / 0.2f, 0, 1) * std::exp(-tt * 1.2f);
-                s.s[i] += std::sin(2 * PI * f * tt + 3 * std::sin(2 * PI * 5.5f * tt)) * env * 0.05f;
-            }
-        }
-        s.normalize(0.7f); return s.s;
+        addClaps(s, 0.1f, 2.4f, 28, 0.5f, true);
+        s.normalize(0.6f); return s.s;
     }
-    case SND_CROWD_LOOP: {
-        const float len = 6.0f; Synth s(len, sr); float y1 = 0, y2 = 0;
-        for (size_t i = 0; i < s.s.size(); ++i) {
-            float tt = s.t(i);
-            float x = noise();
-            y1 += 0.05f * (x - y1); y2 += 0.25f * (x - y2);
-            float am = 0.75f + 0.15f * std::sin(2 * PI * tt / len * 2) + 0.1f * std::sin(2 * PI * tt / len * 5);
-            s.s[i] = (y1 * 1.5f + (y2 - y1) * 0.3f) * am;
-        }
+    case SND_CROWD_LOOP: {   // murmurio: varias conversas ao mesmo tempo
+        const float len = 8.0f; Synth s(len, sr);
+        for (int v = 0; v < 28; ++v)
+            addVoice(s, randf(95, 230), randf(350, 750), randf(1000, 2200), 0, len, randf(0.5f, 1.0f), false);
+        float y = 0;
+        for (size_t i = 0; i < s.s.size(); ++i) { y += 0.01f * (noise() - y); s.s[i] += y * 0.6f; }   // rumor grave do ginasio
+        addClaps(s, 0, len, 1.5f, 0.25f, false);
         // costura do loop: cruza o final com o inicio
-        size_t fade = (size_t)(0.3f * sr), n = s.s.size();
+        size_t fade = (size_t)(0.5f * sr), n = s.s.size();
         for (size_t i = 0; i < fade; ++i) {
             float a = i / (float)fade;
             s.s[i] = s.s[i] * a + s.s[n - fade + i] * (1 - a);
@@ -179,6 +220,37 @@ static bool startVoice(Voice& v, SoundId id, float vol, float pitch, bool loop) 
 }
 #endif
 
+// Gravacoes reais da torcida (opcionais): se o arquivo existir, substitui o
+// som sintetizado. Decodifica para mono float na taxa do dispositivo.
+static bool loadRecording(SoundId id, const char* path, float startSeconds, float maxSeconds, float peak, bool loop) {
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 1, (ma_uint32)sampleRate);
+    ma_uint64 frames = 0;
+    void* data = nullptr;
+    if (ma_decode_file(path, &cfg, &frames, &data) != MA_SUCCESS || frames == 0) return false;
+    const float* p = (const float*)data;
+    size_t first = std::min<size_t>((size_t)frames - 1, (size_t)(startSeconds * sampleRate));
+    size_t n = std::min<size_t>((size_t)frames - first, (size_t)(maxSeconds * sampleRate));
+    std::vector<float> s(p + first, p + first + n);
+    ma_free(data, nullptr);
+    if (loop) {   // costura do loop: cruza o final com o inicio
+        size_t fade = std::min(n / 4, (size_t)(0.5f * sampleRate));
+        for (size_t i = 0; i < fade; ++i) {
+            float a = i / (float)fade;
+            s[i] = s[i] * a + s[n - fade + i] * (1 - a);
+        }
+        s.resize(n - fade);
+    } else {      // corta com fade-out
+        size_t fade = std::min(n / 3, (size_t)(1.0f * sampleRate));
+        for (size_t i = 0; i < fade; ++i) s[n - fade + i] *= 1 - i / (float)fade;
+    }
+    float m = 1e-6f;
+    for (float v : s) m = std::max(m, std::fabs(v));
+    for (float& v : s) v = v / m * peak;
+    buffers[id].swap(s);
+    std::printf("[audio] gravacao carregada: %s\n", path);
+    return true;
+}
+
 bool init() {
 #ifndef NO_AUDIO
     if (ma_engine_init(nullptr, &engine) != MA_SUCCESS) {
@@ -187,8 +259,12 @@ bool init() {
     }
     sampleRate = (float)ma_engine_get_sample_rate(&engine);
     for (int i = 0; i < NUM_SND; ++i) buffers[i] = synth((SoundId)i, sampleRate);
+    // Trechos escolhidos: o miolo constante do ambiente e o pico da comemoracao
+    loadRecording(SND_CROWD_LOOP, "assets/sons/torcida_ambiente.mp3", 14.5f, 15.0f, 0.9f, true);
+    loadRecording(SND_CHEER, "assets/sons/torcida_comemoracao.mp3", 4.6f, 6.0f, 0.95f, false);
     ok = true;
-    startVoice(loopVoice, SND_CROWD_LOOP, crowdLevel, 1.0f, true);
+    ma_engine_set_volume(&engine, vol[VOL_GERAL]);
+    startVoice(loopVoice, SND_CROWD_LOOP, crowdLevel * vol[VOL_TORCIDA], 1.0f, true);
     std::printf("[audio] miniaudio iniciado (%d Hz), %d efeitos sintetizados\n", (int)sampleRate, NUM_SND);
     return true;
 #else
@@ -209,6 +285,8 @@ void shutdown() {
 void play(SoundId id, float volume, float pitch) {
 #ifndef NO_AUDIO
     if (!ok || muted) return;
+    volume *= vol[isCrowd(id) ? VOL_TORCIDA : VOL_EFEITOS];
+    if (volume <= 0.001f) return;
     for (auto& v : voices) {
         if (!v.inUse || !ma_sound_is_playing(&v.sound)) {
             startVoice(v, id, volume, pitch, false);
@@ -231,11 +309,18 @@ void update(float dt) {
         else ++i;
     }
 #ifndef NO_AUDIO
-    if (ok && loopVoice.inUse) ma_sound_set_volume(&loopVoice.sound, muted ? 0.0f : crowdLevel);
+    if (ok && loopVoice.inUse) ma_sound_set_volume(&loopVoice.sound, muted ? 0.0f : crowdLevel * vol[VOL_TORCIDA]);
 #endif
 }
 
 void setCrowdLevel(float level) { crowdLevel = clampf(level, 0, 1); }
+void setVolume(VolumeChannel ch, float v) {
+    vol[ch] = clampf(v, 0, 1);
+#ifndef NO_AUDIO
+    if (ok && ch == VOL_GERAL) ma_engine_set_volume(&engine, vol[ch]);
+#endif
+}
+float volume(VolumeChannel ch) { return vol[ch]; }
 void toggleMute() { muted = !muted; }
 bool isMuted() { return muted; }
 bool available() { return ok; }

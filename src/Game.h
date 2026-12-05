@@ -11,7 +11,7 @@
 
 enum GameState {
     GS_MENU, GS_HELP, GS_SELECT, GS_HUB, GS_PREFIGHT, GS_FIGHT, GS_ROUNDBREAK,
-    GS_RESULT, GS_TRAIN, GS_TRAIN_RESULT, GS_CHAMPION
+    GS_RESULT, GS_TRAIN, GS_TRAIN_RESULT, GS_CHAMPION, GS_OPTIONS
 };
 enum TrainKind { TR_BAG, TR_MITTS, TR_RUN };
 
@@ -104,6 +104,7 @@ public:
 
     // Menus
     int menuSel = 0, hubSel = 0, selectSel = 0;
+    int optSel = 0;           // linha escolhida na tela de Opcoes / na pausa
     std::string hubNotice; float hubNoticeT = 0;
     bool hasSave = false;
 
@@ -175,6 +176,9 @@ private:
     void sleep();
     void saveCareer();
     bool loadCareer();
+    void saveOptions();
+    void loadOptions();
+    bool optionsKey(unsigned char k, int rows);
 
     void updateCamera(float dt);
     void updateEffects(float dt);

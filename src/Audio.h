@@ -13,6 +13,9 @@ enum SoundId {
     SND_CROWD_LOOP, NUM_SND
 };
 
+// Canais de volume ajustaveis na tela de Opcoes
+enum VolumeChannel { VOL_GERAL, VOL_EFEITOS, VOL_TORCIDA, NUM_VOL };
+
 namespace Audio {
     bool init();
     void shutdown();
@@ -20,6 +23,8 @@ namespace Audio {
     void playDelayed(SoundId id, float delay, float volume = 1.0f, float pitch = 1.0f);
     void update(float dt);
     void setCrowdLevel(float level);  // 0..1 volume do ambiente da torcida
+    void setVolume(VolumeChannel ch, float v);   // 0..1, escolhido pelo jogador
+    float volume(VolumeChannel ch);
     void toggleMute();
     bool isMuted();
     bool available();

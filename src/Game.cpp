@@ -13,6 +13,7 @@
 Game game;
 
 static const char* SAVE_FILE = "punchclub3d_save.txt";
+static const char* OPTIONS_FILE = "punchclub3d_opcoes.txt";
 
 // ============================================================================
 //  DADOS: adversarios (escada da carreira) e aparencias
@@ -142,6 +143,7 @@ void Game::init() {
     std::srand(42);
     std::ifstream f(SAVE_FILE);
     hasSave = f.good();
+    loadOptions();
     setupFighters(0, true);
     changeState(GS_MENU);
 }
@@ -188,7 +190,7 @@ void Game::update(float dt) {
 
     crowdHype = approach(crowdHype, 0.25f, 0.4f, dt);
     bool arena = state != GS_TRAIN && state != GS_TRAIN_RESULT && state != GS_HUB;
-    Audio::setCrowdLevel(arena ? 0.15f + crowdHype * 0.45f : 0.0f);
+    Audio::setCrowdLevel(arena ? 0.12f + crowdHype * 0.25f : 0.0f);
     Audio::update(dt);
 }
 
@@ -884,6 +886,37 @@ bool Game::loadCareer() {
     return true;
 }
 
+// Volumes escolhidos pelo jogador (0 a 10 em cada canal)
+void Game::saveOptions() {
+    std::ofstream f(OPTIONS_FILE);
+    for (int i = 0; i < NUM_VOL; ++i) f << (int)std::lround(Audio::volume((VolumeChannel)i) * 10) << " ";
+}
+
+void Game::loadOptions() {
+    std::ifstream f(OPTIONS_FILE);
+    int v[NUM_VOL];
+    for (int i = 0; i < NUM_VOL; ++i) if (!(f >> v[i])) return;
+    for (int i = 0; i < NUM_VOL; ++i) Audio::setVolume((VolumeChannel)i, clampf(v[i] / 10.0f, 0, 1));
+}
+
+// W/S escolhem a linha, A/D (ou setas) ajustam o volume em passos de 10%.
+// Retorna true se a tecla foi usada.
+bool Game::optionsKey(unsigned char k, int rows) {
+    if (k == 'w') { optSel = (optSel + rows - 1) % rows; Audio::play(SND_UI, 0.4f); return true; }
+    if (k == 's') { optSel = (optSel + 1) % rows; Audio::play(SND_UI, 0.4f); return true; }
+    if ((k == 'a' || k == 'd') && optSel < NUM_VOL) {
+        VolumeChannel ch = (VolumeChannel)optSel;
+        float v = Audio::volume(ch) + (k == 'd' ? 0.1f : -0.1f);
+        Audio::setVolume(ch, std::lround(clampf(v, 0, 1) * 10) / 10.0f);
+        saveOptions();
+        // amostra do som para o jogador ouvir o novo volume
+        if (ch == VOL_TORCIDA) Audio::play(SND_CHEER, 0.5f);
+        else Audio::play(SND_PUNCH_HEAD, 0.6f);
+        return true;
+    }
+    return false;
+}
+
 // ============================================================================
 //  CAMERA
 // ============================================================================
@@ -891,7 +924,7 @@ void Game::updateCamera(float dt) {
     float targetFov = 62;
     Vec3 ringC(0, 1.2f, -0.6f);
     switch (state) {
-    case GS_MENU: case GS_HELP: case GS_SELECT: case GS_CHAMPION: {
+    case GS_MENU: case GS_HELP: case GS_SELECT: case GS_CHAMPION: case GS_OPTIONS: {
         float a = gameTime * 0.15f;
         cam.eye = Vec3(std::sin(a) * 5.5f, 2.6f, -0.6f + std::cos(a) * 5.5f);
         cam.target = ringC; cam.up = Vec3(0, 1, 0);
@@ -958,7 +991,7 @@ void Game::updateCamera(float dt) {
 // ============================================================================
 //  ENTRADA
 // ============================================================================
-static int menuCount() { return 5; }
+static int menuCount() { return 6; }
 
 void Game::keyDown(unsigned char k) {
     if (k >= 'A' && k <= 'Z') k = (unsigned char)std::tolower(k);
@@ -980,12 +1013,17 @@ void Game::keyDown(unsigned char k) {
                     else { hubNotice = "Nenhum jogo salvo."; hubNoticeT = 2; } break;
             case 2: changeState(GS_SELECT); break;
             case 3: changeState(GS_HELP); break;
-            case 4: Audio::shutdown(); std::exit(0);
+            case 4: optSel = 0; changeState(GS_OPTIONS); break;
+            case 5: Audio::shutdown(); std::exit(0);
             }
         }
         break;
     case GS_HELP:
         if (enter || k == 27) changeState(GS_MENU);
+        break;
+    case GS_OPTIONS:
+        if (optionsKey(k, NUM_VOL + 1)) break;
+        if (k == 27 || (enter && optSel == NUM_VOL)) { Audio::play(SND_UI, 0.7f); changeState(GS_MENU); }
         break;
     case GS_SELECT:
         if (k == 'a') { selectSel = (selectSel + numOpponents() - 1) % numOpponents(); oppIndex = selectSel; Audio::play(SND_UI, 0.4f); }
@@ -1006,6 +1044,7 @@ void Game::keyDown(unsigned char k) {
     case GS_FIGHT:
     case GS_TRAIN:
         if (paused) {
+            if (optionsKey(k, NUM_VOL)) break;
             if (k == 27 || k == 'p') paused = false;
             if (k == 'q') {
                 if (state == GS_TRAIN) changeState(GS_HUB);
@@ -1013,7 +1052,7 @@ void Game::keyDown(unsigned char k) {
             }
             break;
         }
-        if (k == 27 || k == 'p') { paused = true; break; }
+        if (k == 27 || k == 'p') { paused = true; optSel = 0; break; }
         if (k == 'h') hints = !hints;
         if (state == GS_TRAIN && train == TR_RUN) {
             if (k == 'a') runStep(0);
@@ -1074,10 +1113,10 @@ void Game::specialDown(int k) {
     case GLUT_KEY_F8: cones = !cones; break;
     case GLUT_KEY_F9: ps1 = !ps1; break;
     // Setas navegam nos menus
-    case GLUT_KEY_UP:    if (state == GS_MENU || state == GS_HUB) { keyDown('w'); keyUp('w'); } break;
-    case GLUT_KEY_DOWN:  if (state == GS_MENU || state == GS_HUB) { keyDown('s'); keyUp('s'); } break;
-    case GLUT_KEY_LEFT:  if (state == GS_SELECT) { keyDown('a'); keyUp('a'); } break;
-    case GLUT_KEY_RIGHT: if (state == GS_SELECT) { keyDown('d'); keyUp('d'); } break;
+    case GLUT_KEY_UP:    if (state == GS_MENU || state == GS_HUB || state == GS_OPTIONS || paused) { keyDown('w'); keyUp('w'); } break;
+    case GLUT_KEY_DOWN:  if (state == GS_MENU || state == GS_HUB || state == GS_OPTIONS || paused) { keyDown('s'); keyUp('s'); } break;
+    case GLUT_KEY_LEFT:  if (state == GS_SELECT || state == GS_OPTIONS || paused) { keyDown('a'); keyUp('a'); } break;
+    case GLUT_KEY_RIGHT: if (state == GS_SELECT || state == GS_OPTIONS || paused) { keyDown('d'); keyUp('d'); } break;
     }
 }
 

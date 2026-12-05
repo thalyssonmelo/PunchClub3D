@@ -507,9 +507,9 @@ static void menuScreen(const Game& g) {
     text(cx + 18, H - 268, "3D", 9, INK, 1, false);
     text(x, H - 318, "Boxe em primeira pessoa. Treine e suba até o cinturão.", S1, MUTED);
 
-    const char* items[5] = { "NOVA CARREIRA", "CONTINUAR CARREIRA", "LUTA RÁPIDA", "COMO JOGAR", "SAIR" };
-    float y = H - 400;
-    for (int i = 0; i < 5; ++i) {
+    const char* items[6] = { "NOVA CARREIRA", "CONTINUAR CARREIRA", "LUTA RÁPIDA", "COMO JOGAR", "OPÇÕES", "SAIR" };
+    float y = H - 384;
+    for (int i = 0; i < 6; ++i) {
         bool sel = g.menuSel == i;
         bool dis = (i == 1 && !g.hasSave);
         char num[8]; std::snprintf(num, sizeof num, "%02d", i + 1);
@@ -523,10 +523,41 @@ static void menuScreen(const Game& g) {
             text(x, y, num, S1, DIM);
             text(x + 44, y, items[i], S2, dis ? DIM : PAPER);
         }
-        y -= 54;
+        y -= 50;
     }
     if (g.hubNoticeT > 0) text(x, y - 4, g.hubNotice, S1, GOLD);
     footerHint("W/S ou setas: navegar   Enter: escolher   M: som   F1: depuração   F2-F9: recursos gráficos");
+}
+
+// Linhas de volume (tela de Opcoes e pausa). y = topo da primeira linha.
+static void volumeRows(const Game& g, float x, float y, float w, bool showBack) {
+    const char* names[NUM_VOL] = { "VOLUME GERAL", "EFEITOS", "TORCIDA" };
+    const Col cols[NUM_VOL] = { PAPER, RED, BLUE };
+    int rows = NUM_VOL + (showBack ? 1 : 0);
+    for (int i = 0; i < rows; ++i) {
+        float ry = y - i * 64;
+        bool sel = g.optSel == i;
+        if (sel) { rect(x + 4, ry - 48 - 4, w, 48, INK); rect(x, ry - 48, w, 48, mix(PANEL, RED, 0.35f)); rect(x, ry - 48, 6, 48, RED); }
+        if (i == NUM_VOL) { text(x + 24, ry - 32, "VOLTAR", S2, sel ? PAPER : MUTED); continue; }
+        float v = Audio::volume((VolumeChannel)i);
+        text(x + 24, ry - 32, names[i], S2, sel ? PAPER : MUTED);
+        float bx = x + 300, bw = w - 300 - 130;
+        if (sel) text(bx - 26, ry - 32, "<", S2, GOLD);
+        segBar(bx, ry - 35, bw, 22, v, 1, cols[i]);
+        if (sel) text(bx + bw + 10, ry - 32, ">", S2, GOLD);
+        textR(x + w - 16, ry - 32, std::to_string((int)std::lround(v * 100)) + "%", S2, v > 0 ? PAPER : DIM);
+    }
+    if (Audio::isMuted()) textC(x + w / 2, y - rows * 64 - 16, "SOM DESLIGADO (aperte M para ligar)", S1, GOLD);
+}
+
+static void optionsScreen(const Game& g) {
+    rect(0, 0, W, H, INK, 0.45f);
+    title(W / 2, H - 110, "OPÇÕES", 7, GOLD);
+    float w = 760, h = 360, x = std::floor(W / 2 - w / 2), y = 170;
+    panel(x, y, w, h, GOLD);
+    text(x + 24, y + h - 40, "SOM", S2, GOLD);
+    volumeRows(g, x + 24, y + h - 64, w - 48, true);
+    footerHint("W/S: escolher   A/D ou setas: diminuir/aumentar   M: liga/desliga o som   ESC: voltar");
 }
 
 static void helpScreen() {
@@ -873,14 +904,20 @@ void render(const Game& g) {
         case GS_TRAIN:        trainHud(g); break;
         case GS_TRAIN_RESULT: trainResultScreen(g); break;
         case GS_CHAMPION:     championScreen(g); break;
+        case GS_OPTIONS:      optionsScreen(g); break;
     }
     if (g.state == GS_FIGHT || g.state == GS_TRAIN) popups(g);
     messages(g);
 
     if (g.paused) {
         rect(0, 0, W, H, INK, 0.6f);
-        title(W / 2, H / 2 + 10, "PAUSA", 10, PAPER);
-        textC(W / 2, H / 2 - 50, "ESC ou P: continuar      Q: sair (sem resultado)", S2, PAPER);
+        title(W / 2, H - 170, "PAUSA", 10, PAPER);
+        textC(W / 2, H - 220, "ESC ou P: continuar      Q: sair (sem resultado)", S2, PAPER);
+        float w = 760, x = std::floor(W / 2 - w / 2);
+        panel(x, 150, w, 280, GOLD);
+        text(x + 24, 390, "SOM", S2, GOLD);
+        volumeRows(g, x + 24, 366, w - 48, false);
+        textC(W / 2, 110, "W/S: escolher   A/D ou setas: diminuir/aumentar   M: liga/desliga o som", S1, MUTED);
     }
     if (g.showDebug) debugPanel(g);
 
