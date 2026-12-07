@@ -14,8 +14,6 @@
 #include "GLInclude.h"
 #include <cstdio>
 
-extern const char* hubItem(int i);
-
 namespace Hud {
 
 static float W = 1280, H = 720, T = 0;
@@ -338,7 +336,7 @@ static void fighterBars(const Fighter& f, bool left, const std::string& name) {
     std::string up = upper(name);
     if (left) tag(x, top - th, up, S2, corner, INK);
     else tag(x + bw, top - th, up, S2, corner, INK, 1, true);
-    std::string kd = "QUEDAS " + std::to_string(f.knockdowns) + "/3";
+    std::string kd = "QUEDAS " + std::to_string(f.knockdowns) + "/" + std::to_string(Game::MAX_KNOCKDOWNS);
     if (left) textR(x + bw, top - th + 8, kd, S1, f.knockdowns ? GOLD : MUTED);
     else text(x, top - th + 8, kd, S1, f.knockdowns ? GOLD : MUTED);
     // vida (pisca quando esta baixa)
@@ -347,48 +345,22 @@ static void fighterBars(const Fighter& f, bool left, const std::string& name) {
     if (hp < 0.25f && std::sin(T * 12) > 0) hc = mix(corner, PAPER, 0.5f);
     float hy = top - th - 12 - 28;
     bar(x, hy, bw, 28, hp, hc, !left);
-    // folego
+    // folego / estamina
     float sw = 256, sy = hy - 12 - 16;
-    bar(left ? x : x + bw - sw, sy, sw, 16, f.stamina / f.maxStamina, { 0.91f, 0.89f, 0.85f }, !left);
+    Col sc = f.isStaminaDepleted() ? RED : Col{ 0.91f, 0.89f, 0.85f };
+    bar(left ? x : x + bw - sw, sy, sw, 16, f.stamina / f.maxStamina, sc, !left);
     // estado
     std::string st;
     Col stc = GOLD;
     if (f.status != ST_ACTIVE) st = "CAÍDO";
     else if (f.stunTimer > 0) st = "ATORDOADO";
-    else if (f.stamina < f.maxStamina * 0.15f) st = "SEM FÔLEGO";
+    else if (f.isStaminaDepleted()) { st = "SEM ESTAMINA"; stc = RED; }
+    else if (f.stamina < f.maxStamina * 0.18f) st = "POUCO FÔLEGO";
     else if (f.exposedTimer > 0) st = "EXPOSTO";
     if (f.furyTimer > 0) { st = "FÚRIA " + fmt("%.1fs", f.furyTimer); stc = { 1.0f, 0.45f, 0.1f }; }
     if (!st.empty()) {
         float ty = sy - 10 - tagH(S1);
         if (left) tag(x, ty, st, S1, stc, INK); else tag(x + bw, ty, st, S1, stc, INK, 1, true);
-    }
-}
-
-static const char* defenseHint(PunchType t) {
-    switch (t) {
-        case RETO:   return "guarda (Espaço), inclinar (A/D) ou abaixar (S)";
-        case GANCHO: return "guarda (Espaço), abaixar (S) ou inclinar";
-        case UPPER:  return "INCLINE (A/D)!  abaixar não adianta";
-        case CORPO:  return "guarda BAIXA (Espaço+S)";
-        default: return "";
-    }
-}
-
-static void telegraphHints(const Game& g) {
-    if (!g.hints) return;
-    for (int h = 0; h < 2; ++h) {
-        const Hand& hd = g.opp.hands[h];
-        if (hd.phase != HAND_WINDUP) continue;
-        float sx, sy;
-        if (!proj(g.opp.headPos() + Vec3(0, 0.32f, 0), sx, sy)) continue;
-        std::string name = hd.feint ? "???" : punchName(hd.type);
-        float side = (h == 0) ? -1.0f : 1.0f;   // mao esquerda do adversario aparece a DIREITA da tela
-        std::string arrow = hd.type == GANCHO ? (side < 0 ? " vem da DIREITA" : " vem da ESQUERDA") : "";
-        std::string s = "! " + name + arrow + " !";
-        float blink = std::sin(T * 25) > 0 ? 1.0f : 0.75f;
-        float w = textW(s, S2) + 2 * (S2 * 2 + 2);
-        tag(sx - w / 2, sy, s, S2, mix(GOLD, PAPER, 1 - blink), INK);
-        if (!hd.feint) textC(sx, sy - 22, defenseHint(hd.type), S1, PAPER, 0.95f);
     }
 }
 
@@ -402,14 +374,14 @@ static void crosshair(const Game& g) {
     if (counter) {
         float w = textW("CONTRA-ATAQUE!", S2) + 2 * (S2 * 2 + 2);
         tag(cx - w / 2, cy - 60, "CONTRA-ATAQUE!", S2, GOLD, INK);
-        bar(cx - 70, cy - 82, 140, 14, g.player.counterTimer / 0.7f, GOLD);
+        bar(cx - 70, cy - 82, 140, 14, g.player.counterTimer / 0.72f, GOLD);
     }
 }
 
 static void controlsFooter() {
     rect(0, 0, W, 44, INK, 0.75f);
     textC(W / 2, 26, "J/clique esq.: soco esquerdo   L/clique dir.: soco direito   +W uppercut   +S corpo   +A/D gancho", S1, MUTED);
-    textC(W / 2, 8, "Espaço: guarda (+S baixa)   A/D: inclinar   S: abaixar   F: fúria   P: pausa   H: dicas", S1, MUTED);
+    textC(W / 2, 8, "Espaço: guarda (+S baixa)   A/D: inclinar   S: abaixar   F: fúria   P: pausa   H: controles", S1, MUTED);
 }
 
 static void fightHud(const Game& g) {
@@ -443,12 +415,11 @@ static void fightHud(const Game& g) {
     bar(fx, fy, fw, 22, g.player.fury / 100.0f, full ? mix(GOLD, PAPER, std::sin(T * 10) > 0 ? 0.35f : 0.0f) : GOLD);
 
     crosshair(g);
-    telegraphHints(g);
 
     // Contagem de knockdown
     if (g.whoDown == 1) {
         rect(0, 0, W, H, INK, 0.3f);
-        title(W / 2, H * 0.3f + 10, "LEVANTE! ALTERNE J E L!", 4, GOLD);
+        title(W / 2, H * 0.3f + 10, "LEVANTE! CLIQUE RÁPIDO OU APERTE J / L!", 4, GOLD);
         bar(W / 2 - 200, H * 0.3f - 40, 400, 28, g.mash, GREEN);
     }
     if (g.whoDown != 0 && g.pendingTKO < 0)
@@ -505,13 +476,12 @@ static void menuScreen(const Game& g) {
     rect(cx + 6, H - 282 - 6, textW("3D", 9) + 36, 9 * 7 + 28, INK);
     rect(cx, H - 282, textW("3D", 9) + 36, 9 * 7 + 28, RED);
     text(cx + 18, H - 268, "3D", 9, INK, 1, false);
-    text(x, H - 318, "Boxe em primeira pessoa. Treine e suba até o cinturão.", S1, MUTED);
+    text(x, H - 318, "Boxe estratégico em primeira pessoa. Tempo, defesa e precisão.", S1, MUTED);
 
-    const char* items[6] = { "NOVA CARREIRA", "CONTINUAR CARREIRA", "LUTA RÁPIDA", "COMO JOGAR", "OPÇÕES", "SAIR" };
-    float y = H - 384;
-    for (int i = 0; i < 6; ++i) {
+    const char* items[5] = { "LUTAR", "TREINO DE MANOPLAS", "COMO JOGAR", "OPÇÕES", "SAIR" };
+    float y = H - 392;
+    for (int i = 0; i < 5; ++i) {
         bool sel = g.menuSel == i;
-        bool dis = (i == 1 && !g.hasSave);
         char num[8]; std::snprintf(num, sizeof num, "%02d", i + 1);
         if (sel) {
             rect(x - 16 + 6, y - 12 - 6, 470, 46, INK);
@@ -521,11 +491,10 @@ static void menuScreen(const Game& g) {
             text(x + 470 - 52, y, ">", S2, INK, 1, false);
         } else {
             text(x, y, num, S1, DIM);
-            text(x + 44, y, items[i], S2, dis ? DIM : PAPER);
+            text(x + 44, y, items[i], S2, PAPER);
         }
-        y -= 50;
+        y -= 52;
     }
-    if (g.hubNoticeT > 0) text(x, y - 4, g.hubNotice, S1, GOLD);
     footerHint("W/S ou setas: navegar   Enter: escolher   M: som   F1: depuração   F2-F9: recursos gráficos");
 }
 
@@ -565,13 +534,13 @@ static void helpScreen() {
     panel(24, 48, W - 48, H - 72, GOLD);
     title(W / 2, H - 82, "COMO JOGAR", 5, GOLD);
     std::string left =
-        "ATAQUE (o golpe depende da sua postura):\n"
+        "ATAQUE CADENCIADO (o golpe depende da postura):\n"
         "  J / clique esquerdo .... soco com a mão esquerda\n"
         "  L / clique direito ..... soco com a mão direita\n"
-        "  parado + soco .......... DIRETO (rápido, barato)\n"
-        "  segurando A ou D ....... GANCHO (curva por fora)\n"
-        "  segurando W ............ UPPERCUT (forte, caro)\n"
-        "  segurando S ............ CORPO (tira fôlego)\n"
+        "  parado + soco .......... DIRETO (preciso, econômico)\n"
+        "  segurando A ou D ....... GANCHO (arco lateral)\n"
+        "  segurando W ............ UPPERCUT (pesado, lento)\n"
+        "  segurando S ............ CORPO (drena estamina)\n"
         "\n"
         "DEFESA:\n"
         "  Espaço ......... guarda alta (protege a cabeça)\n"
@@ -580,33 +549,30 @@ static void helpScreen() {
         "  S .............. abaixar (esquiva diretos/ganchos)\n"
         "  Não é possível socar com a guarda fechada!\n"
         "\n"
-        "LEIA O ADVERSÁRIO: a luva brilha no preparo:\n"
+        "COR DAS LUVAS DO ADVERSÁRIO (único indicador):\n"
         "  branco = direto   amarelo = gancho\n"
         "  vermelho = uppercut   azul = corpo\n"
-        "  O golpe vai onde você ESTAVA quando ele\n"
-        "  começou a preparar: saia da linha a tempo!";
+        "  Observe a luva e saia da linha no tempo certo!";
     std::string right =
-        "MECÂNICAS ESPECIAIS:\n"
-        "  CONTRA-ATAQUE: esquive e acerte logo = dano x1.6\n"
-        "  APARAR: guarda no último instante = o atacante\n"
-        "     fica atordoado e abre o contra-ataque\n"
-        "  Golpe errado deixa quem errou EXPOSTO (x1.25)\n"
-        "  Guarda gasta fôlego; sem fôlego ela QUEBRA\n"
-        "  Sem fôlego seus socos ficam lentos e fracos\n"
-        "  FÚRIA (F): enche acertando e esquivando.\n"
-        "     Câmera lenta no adversário e golpes x1.5\n"
-        "  KNOCKDOWN: alterne J e L para levantar\n"
-        "  3 quedas = nocaute técnico. 3 rounds de 90s\n"
+        "ESTRATÉGIA E ESTAMINA:\n"
+        "  ESTAMINA: recupera lentamente. Ao chegar a ZERO,\n"
+        "     você NÃO pode desferir golpes nem causar dano!\n"
+        "  CONTRA-ATAQUE: esquive e responda rápido = x1.45\n"
+        "  APARAR: guarda no último instante atordoa o rival\n"
+        "  Golpe no vazio deixa quem errou EXPOSTO (x1.20)\n"
         "\n"
-        "CARREIRA (estilo Punch Club):\n"
-        "  Treine Força (saco), Agilidade (manoplas) e\n"
-        "  Resistência (corrida). Trabalhe, coma e durma.\n"
-        "  Atributos não treinados caem com o tempo!\n"
-        "  Vença os 5 lutadores.\n"
+        "FÚRIA E KNOCKDOWNS:\n"
+        "  FÚRIA (F): evolução gradual acertando e esquivando.\n"
+        "     Sofrer um KNOCKDOWN zera toda a fúria acumulada!\n"
+        "  KNOCKDOWN: clique rápido ou aperte J/L para levantar.\n"
+        "     O 2º e o 3º knockdowns exigem muito mais cliques!\n"
+        "     4 quedas = nocaute técnico. 3 rounds de 60s.\n"
         "\n"
-        "IA: cada adversário tem personalidade. O campeão\n"
-        "APRENDE seus padrões (Markov) e escolhe os\n"
-        "golpes que funcionam (UCB1).";
+        "MODOS DE JOGO:\n"
+        "  LUTAR: enfrente 5 rivais com IA adaptativa (Markov +\n"
+        "     UCB1) que ajusta guarda alta/baixa e esquivas.\n"
+        "  TREINO DE MANOPLAS: aprimore reflexos, combinações\n"
+        "     e leitura das cores das luvas com o treinador.";
     textLines(56, H - 138, left, S1, 22, PAPER);
     textLines(W / 2 + 16, H - 138, right, S1, 22, PAPER);
     textC(W / 2, 72, "Enter ou ESC para voltar", S2, GOLD);
@@ -633,83 +599,17 @@ static void opponentCard(const OpponentDef& d, float x, float y, float w, float 
     statRow(sx, sy, sw, "Força", d.forca, 10, RED);
     statRow(sx, sy - 30, sw, "Agilidade", d.agilidade, 10, { 0.3f, 0.75f, 1.0f });
     statRow(sx, sy - 60, sw, "Resistência", d.resistencia, 10, GREEN);
-    text(sx, sy - 96, "Prêmio: $" + std::to_string(d.reward), S1, GREEN);
-    text(sx + 180, sy - 96, fmt("Aprendizado da IA: %.0f%%", d.p.learning * 100), S1, PAPER);
+    text(sx, sy - 96, fmt("Defesa: %.0f%%", d.p.defense * 100), S1, GREEN);
+    text(sx + 180, sy - 96, fmt("Adaptação da IA: %.0f%%", d.p.learning * 100), S1, PAPER);
 }
 
 static void selectScreen(const Game& g) {
     rect(0, 0, W, H, INK, 0.35f);
-    title(W / 2, H - 110, "LUTA RÁPIDA", 6, GOLD);
+    title(W / 2, H - 110, "ESCOLHA O ADVERSÁRIO", 6, GOLD);
     const OpponentDef& d = Game::opponentDef(g.selectSel);
     opponentCard(d, W / 2 - 320, 170, 640, 300, "ADVERSÁRIO " + std::to_string(g.selectSel + 1) + "/" + std::to_string(Game::numOpponents()));
     textC(W / 2, 100, "<  A / D  >   escolher      Enter: lutar      ESC: voltar", S2, PAPER);
-    footerHint("Na luta rápida você tem Força 6, Agilidade 6 e Resistência 6");
-}
-
-static void hubScreen(const Game& g) {
-    const Career& c = g.career;
-    // Cabecalho
-    title(24, H - 72, "ACADEMIA", 6, PAPER, 1, false);
-    float chx = 24 + textW("ACADEMIA", 6) + 40, chy = H - 70;
-    chx += tag(chx, chy, "DIA " + std::to_string(c.day), S1, PANEL, PAPER) + 12;
-    chx += tag(chx, chy, "$" + std::to_string(c.money), S1, PANEL, GREEN) + 12;
-    chx += tag(chx, chy, "FAMA " + std::to_string(c.fame), S1, PANEL, PAPER) + 12;
-    tag(chx, chy, "CARTEL " + std::to_string(c.wins) + "V " + std::to_string(c.losses) + "D", S1, PANEL, PAPER);
-    float ex = W - 24 - 300;
-    text(ex, H - 46, "ENERGIA", S1, MUTED);
-    textR(W - 24, H - 46, std::to_string(c.energy) + " / 100", S1, PAPER);
-    bar(ex, H - 82, 300, 24, c.energy / 100.0f, PAPER);
-
-    // Seu lutador
-    float px = 24, pw = 400, ptop = H - 104, ph = 424, py = ptop - ph;
-    panel(px, py, pw, ph, RED);
-    text(px + 24, ptop - 40, "SEU LUTADOR", S2, { 1.0f, 0.54f, 0.45f });
-    const char* names[3] = { "FORÇA", "AGILIDADE", "RESISTÊNCIA" };
-    const char* what[3] = { "dano", "velocidade", "vida e fôlego" };
-    float vals[3] = { c.forca, c.agilidade, c.resistencia };
-    for (int i = 0; i < 3; ++i) {
-        float y = ptop - 92 - i * 100;
-        text(px + 24, y, names[i], S2, PAPER);
-        textR(px + pw - 24, y, fmt("%.2f", vals[i]), S3, PAPER);
-        segBar(px + 24, y - 30, pw - 48, 18, vals[i], 10, RED);
-        textR(px + pw - 24, y - 56, what[i], S1, DIM);
-        if (c.trained[i]) text(px + 24, y - 56, "Treinado hoje", S1, GREEN);
-        else text(px + 24, y - 56, "Cai ao dormir", S1, GOLD);
-    }
-    text(px + 24, py + 40, "O ganho de cada treino diminui", S1, DIM);
-    text(px + 24, py + 20, "conforme o atributo sobe.", S1, DIM);
-
-    // Acoes
-    float ax = 448, aw = W - 24 - ax, atop = H - 104, ah = 8 * 34 + 64, ay = atop - ah;
-    panel(ax, ay, aw, ah, PAPER);
-    text(ax + 24, atop - 40, "O QUE FAZER HOJE?", S2, PAPER);
-    for (int i = 0; i < 8; ++i) {
-        float y = atop - 84 - i * 34;
-        bool sel = g.hubSel == i;
-        if (sel) { rect(ax + 16 + 4, y - 10 - 4, aw - 32, 32, INK); rect(ax + 16, y - 10, aw - 32, 32, RED); }
-        text(ax + 28, y, std::to_string(i + 1), S1, sel ? INK : DIM, 1, !sel);
-        text(ax + 56, y, hubItem(i), S1, sel ? INK : (i == 6 ? GOLD : PAPER), 1, !sel);
-    }
-
-    // Proximo adversario
-    if (c.next < Game::numOpponents())
-        opponentCard(Game::opponentDef(c.next), ax, 48, aw, ay - 48 - 20,
-                     "PRÓXIMO ADVERSÁRIO (" + std::to_string(c.next + 1) + "/" + std::to_string(Game::numOpponents()) + ")");
-    else {
-        panel(ax, 48, aw, ay - 68, GOLD);
-        title(ax + aw / 2, 48 + (ay - 68) / 2 - 10, "VOCÊ É O CAMPEÃO!", 5, GOLD);
-    }
-    // Aviso
-    if (g.hubNoticeT > 0) {
-        float a = clampf(g.hubNoticeT, 0, 1);
-        std::vector<std::string> lines = wrap(g.hubNotice, pw - 48, S1);
-        float nh = 24 + 20 * (float)lines.size();
-        box(px, 48, pw, nh, mix(PANEL, GOLD, 0.15f), 0.95f * a);
-        rect(px + 4, 52, 6, nh - 8, GOLD, a);
-        float ly = 48 + nh - 28;
-        for (const std::string& l : lines) { text(px + 24, ly, l, S1, PAPER, a); ly -= 20; }
-    }
-    footerHint("W/S ou setas: escolher    Enter ou 1-8: confirmar    ESC: salvar e sair");
+    footerHint("3 rounds de 60 segundos  |  Gerencie sua estamina e observe as cores das luvas");
 }
 
 static void prefightScreen(const Game& g) {
@@ -725,7 +625,7 @@ static void prefightScreen(const Game& g) {
     const Fighter& p = g.player;
     textC(W * 0.25f, H - 124, fmt2("Força %.1f   Agilidade %.1f", p.forca, p.agilidade) + fmt("   Resistência %.1f", p.resistencia), S1, MUTED, a);
     textC(W * 0.75f, H - 124, std::string("\"") + d.nick + "\"", S1, GOLD, a);
-    textC(W / 2, 64, std::string(g.quickFight ? "Luta rápida" : "Carreira - luta " + std::to_string(g.oppIndex + 1)) + "   |   3 rounds de 90 segundos", S2, PAPER, a);
+    textC(W / 2, 64, "Combate Oficial   |   3 rounds de 60 segundos", S2, PAPER, a);
     textC(W / 2, 30, "Enter para pular", S1, MUTED, a);
 }
 
@@ -765,7 +665,7 @@ static void roundBreakScreen(const Game& g) {
     panel(W / 2 - 290, 140, 580, 400, PAPER);
     statsTable(g, W / 2 - 260, 490, 520);
     textC(W / 2, 96, fmt("Próximo round em %.0f s   (Enter para começar já)", std::max(0.0f, 6.0f - g.stateTimer)), S2, PAPER);
-    textC(W / 2, 64, "No intervalo você recupera 30% da vida perdida e todo o fôlego.", S1, MUTED);
+    textC(W / 2, 64, "No intervalo você recupera 22% da vida perdida e todo o fôlego.", S1, MUTED);
 }
 
 static void resultScreen(const Game& g) {
@@ -779,39 +679,33 @@ static void resultScreen(const Game& g) {
 }
 
 static void trainHud(const Game& g) {
-    const char* titles[3] = { "TREINO DE FORÇA - SACO DE PANCADAS", "TREINO DE AGILIDADE - MANOPLAS", "TREINO DE RESISTÊNCIA - CORRIDA" };
-    const char* tips[3] = {
-        "Soque o saco! Acertar quando ele VOLTA na sua direção vale 50% a mais. Cuidado com o fôlego.",
-        "Acerte a manopla AMARELA com o golpe indicado. Às vezes o treinador ataca: esquive ou defenda!",
-        "Aperte A e D alternadamente NO RITMO das marcas. Ritmo perfeito = mais velocidade."
-    };
-    const Col accent[3] = { RED, { 0.3f, 0.75f, 1.0f }, GREEN };
+    const Col accent = { 0.3f, 0.75f, 1.0f };
     float tw = std::min(W - 48, 1180.0f);
-    panel(W / 2 - tw / 2, H - 96, tw, 80, accent[g.train]);
-    textC(W / 2, H - 50, titles[g.train], S2, GOLD);
-    textC(W / 2, H - 78, tips[g.train], S1, PAPER);
+    panel(W / 2 - tw / 2, H - 96, tw, 80, accent);
+    textC(W / 2, H - 50, "TREINO DE MANOPLAS", S2, GOLD);
+    textC(W / 2, H - 78, "Acerte a manopla AMARELA com o golpe pedido. Quando o treinador atacar, leia a cor da luva e defenda!", S1, PAPER);
 
     // Painel de placar
-    float px = 24, pw = 280, ptop = H - 120, ph = g.train != TR_RUN ? 270 : 220, py = ptop - ph;
-    panel(px, py, pw, ph, accent[g.train]);
-    float left = std::max(0.0f, 20.0f - g.trainTime);
+    float px = 24, pw = 280, ptop = H - 120, ph = 270, py = ptop - ph;
+    panel(px, py, pw, ph, accent);
+    float left = std::max(0.0f, 30.0f - g.trainTime);
     text(px + 24, ptop - 36, "TEMPO", S1, MUTED);
-    text(px + 24, ptop - 82, fmt("%.1fs", g.trainStarted ? left : 20.0f), 6, PAPER);
-    text(px + 24, ptop - 112, g.train == TR_RUN ? "DISTÂNCIA" : "PONTOS", S1, MUTED);
-    text(px + 24, ptop - 150, g.train == TR_RUN ? fmt("%.0f m", g.runPos) : fmt("%.0f", g.trainScore), 5, PAPER);
+    text(px + 24, ptop - 82, fmt("%.1fs", g.trainStarted ? left : 30.0f), 6, PAPER);
+    text(px + 24, ptop - 112, "PONTOS", S1, MUTED);
+    text(px + 24, ptop - 150, fmt("%.0f", g.trainScore), 5, PAPER);
     float cwid = tag(px + 24, ptop - 196, "x" + std::to_string(g.trainCombo), S2, GOLD, INK);
     text(px + 24 + cwid + 14, ptop - 182, "COMBO", S1, PAPER);
     text(px + 24 + cwid + 14, ptop - 200, "melhor " + std::to_string(g.trainBest), S1, MUTED);
-    if (g.train != TR_RUN) {
-        text(px + 24, ptop - 228, "FÔLEGO", S1, MUTED);
-        bar(px + 110, ptop - 236, pw - 134, 18, g.player.stamina / g.player.maxStamina, { 0.91f, 0.89f, 0.85f });
-    }
+    text(px + 24, ptop - 228, "ESTAMINA", S1, MUTED);
+    Col sc = g.player.isStaminaDepleted() ? RED : Col{ 0.91f, 0.89f, 0.85f };
+    bar(px + 124, ptop - 236, pw - 148, 18, g.player.stamina / g.player.maxStamina, sc);
+
     if (!g.trainStarted) {
         int c = 3 - (int)g.stateTimer;
         title(W / 2, H / 2 - 40, c > 0 ? std::to_string(c) : "VAI!", 16, PAPER);
     }
 
-    if (g.train == TR_MITTS && g.mittTarget >= 0) {
+    if (g.mittTarget >= 0) {
         float sx, sy;
         static const Vec3 P[6] = { Vec3(-0.14f, 1.58f, -0.72f), Vec3(0.14f, 1.58f, -0.72f), Vec3(-0.36f, 1.52f, -0.66f),
                                    Vec3(0.36f, 1.52f, -0.66f), Vec3(0.0f, 1.12f, -0.70f), Vec3(0.0f, 1.32f, -0.62f) };
@@ -822,56 +716,16 @@ static void trainHud(const Game& g) {
         }
         bar(W / 2 - 110, 110, 220, 18, g.mittTimer / std::max(0.1f, g.mittWindow), GOLD);
     }
-    if (g.train == TR_MITTS && g.coachSwinging && g.hints) telegraphHints(g);
-
-    if (g.train == TR_RUN) {
-        // Trilha de ritmo: marcas se aproximam da linha central
-        float cx = std::floor(W / 2), y = 120, w = 600;
-        box(cx - w / 2, y - 26, w, 52, PANEL, 0.9f);
-        rect(cx - 3, y - 30, 6, 60, PAPER);
-        const float beat = 0.42f;
-        int cur = (int)std::floor(g.runBeatT / beat);
-        for (int n = cur - 1; n <= cur + 8; ++n) {
-            if (n < 0) continue;
-            float dtb = n * beat - g.runBeatT;       // tempo ate a batida n
-            float x = std::floor(cx + dtb * 260);
-            if (x < cx - w / 2 + 16 || x > cx + w / 2 - 16) continue;
-            int foot = n % 2;
-            bool done = n <= g.runLastBeat;
-            float a = done ? 0.3f : 1.0f;
-            Col fc = foot == 0 ? Col{ 0.3f, 0.6f, 1.0f } : Col{ 1.0f, 0.6f, 0.3f };
-            rect(x - 12, y - 16, 24, 32, INK, a);
-            rect(x - 10, y - 14, 20, 28, fc, a);
-            textC(x, y - 6, foot == 0 ? "A" : "D", S1, INK, a);
-        }
-        int next = std::max(g.runLastBeat + 1, (int)std::floor(g.runBeatT / beat + 0.5f));
-        textC(cx, y + 40, std::string("Próximo pé: ") + (next % 2 == 0 ? "A (esquerdo)" : "D (direito)"), S2, PAPER);
-        if (g.runFeedbackT > 0) title(cx, y + 74, g.runFeedback, 4, GOLD, clampf(g.runFeedbackT * 2, 0, 1));
-        float vx = W - 24 - 280;
-        panel(vx, H - 220, 280, 100, GREEN);
-        text(vx + 24, H - 156, "VELOCIDADE", S1, MUTED);
-        textR(vx + 256, H - 156, fmt("%.1f m/s", g.runSpeed), S1, PAPER);
-        bar(vx + 24, H - 196, 232, 22, g.runSpeed / 9.0f, GREEN);
-    } else crosshair(g);
+    crosshair(g);
+    if (g.hints) controlsFooter();
 }
 
 static void trainResultScreen(const Game& g) {
     rect(0, 0, W, H, INK, 0.45f);
     title(W / 2, H - 140, "TREINO CONCLUÍDO", 7, GREEN);
-    panel(W / 2 - 320, H / 2 - 110, 640, 180, GREEN);
-    textLines(W / 2 - 284, H / 2 + 20, g.trainResultText, S2, 34, PAPER);
-    textC(W / 2, 80, "Enter para voltar à academia", S2, PAPER);
-}
-
-static void championScreen(const Game& g) {
-    rect(0, 0, W, H, INK, 0.4f);
-    bool on = std::sin(T * 3) > 0;
-    title(W / 2, H * 0.6f, "CAMPEÃO!", 14, on ? GOLD : mix(GOLD, PAPER, 0.4f));
-    const Career& c = g.career;
-    textC(W / 2, H * 0.6f - 70, "Você venceu todos os adversários e conquistou o cinturão!", S3, PAPER);
-    textC(W / 2, H * 0.6f - 110, "Dias de carreira: " + std::to_string(c.day) + "    Vitórias: " + std::to_string(c.wins) +
-                                 "    Derrotas: " + std::to_string(c.losses) + "    Dinheiro: $" + std::to_string(c.money), S2, GOLD);
-    textC(W / 2, 60, "Enter para voltar ao menu", S2, PAPER);
+    panel(W / 2 - 340, H / 2 - 110, 680, 180, GREEN);
+    textLines(W / 2 - 304, H / 2 + 20, g.trainResultText, S2, 34, PAPER);
+    textC(W / 2, 80, "Enter: voltar ao menu      R: treinar novamente", S2, PAPER);
 }
 
 // ---------------------------------------------------------------------------
@@ -896,14 +750,12 @@ void render(const Game& g) {
         case GS_MENU:         menuScreen(g); break;
         case GS_HELP:         helpScreen(); break;
         case GS_SELECT:       selectScreen(g); break;
-        case GS_HUB:          hubScreen(g); break;
         case GS_PREFIGHT:     prefightScreen(g); break;
         case GS_FIGHT:        fightHud(g); break;
         case GS_ROUNDBREAK:   roundBreakScreen(g); break;
         case GS_RESULT:       resultScreen(g); break;
         case GS_TRAIN:        trainHud(g); break;
         case GS_TRAIN_RESULT: trainResultScreen(g); break;
-        case GS_CHAMPION:     championScreen(g); break;
         case GS_OPTIONS:      optionsScreen(g); break;
     }
     if (g.state == GS_FIGHT || g.state == GS_TRAIN) popups(g);

@@ -454,10 +454,10 @@ enum DrawMode { DRAW_FULL, DRAW_ARMS };
 
 static void telegraphColor(PunchType t, float& r, float& g, float& b) {
     switch (t) {
-        case RETO:   r = 1.0f; g = 1.0f; b = 1.0f; break;
-        case GANCHO: r = 1.0f; g = 0.8f; b = 0.1f; break;
-        case UPPER:  r = 1.0f; g = 0.2f; b = 0.1f; break;
-        case CORPO:  r = 0.2f; g = 0.8f; b = 1.0f; break;
+        case RETO:   r = 1.00f; g = 1.00f; b = 1.00f; break; // Branco: Direto
+        case GANCHO: r = 1.00f; g = 0.82f; b = 0.05f; break; // Amarelo: Gancho
+        case UPPER:  r = 1.00f; g = 0.12f; b = 0.08f; break; // Vermelho: Uppercut
+        case CORPO:  r = 0.10f; g = 0.80f; b = 1.00f; break; // Azul: Golpe no corpo
         default:     r = g = b = 1; break;
     }
 }
@@ -483,11 +483,16 @@ static void drawFighter(const Fighter& f, const Appearance& L, DrawMode mode, in
     glDisable(GL_CULL_FACE);
 
     Vec3 head = f.headPos();
-    Vec3 hips = f.local(f.lean * 0.05f, 0.95f - f.duck * 0.15f, 0);
+    Vec3 hips = f.local(f.lean * 0.05f, 0.95f - f.duck * 0.15f - f.punchDip() * 0.55f, 0);
     if (f.downAnim > 0.001f) hips = lerp(hips, f.local(0, 0.2f, -0.35f), easeInOut(f.downAnim));
     Vec3 spineUp = normalize(head - hips);
-    Vec3 bodyF = normalize(cross(spineUp, R));
-    Vec3 bodyR = normalize(cross(bodyF, spineUp));
+    Vec3 baseF = normalize(cross(spineUp, R));
+    Vec3 baseR = normalize(cross(baseF, spineUp));
+    // Rotacao biomecanica do tronco nos golpes (quadril e peitoral acompanham o soco)
+    float tw = f.torsoTwist() * 0.85f;
+    float ct = std::cos(tw), st = std::sin(tw);
+    Vec3 bodyR = normalize(baseR * ct + baseF * st);
+    Vec3 bodyF = normalize(baseF * ct - baseR * st);
 
     if (mode == DRAW_FULL) {
         // ---- Pernas ----
@@ -555,7 +560,7 @@ static void drawFighter(const Fighter& f, const Appearance& L, DrawMode mode, in
         prism(hips + spineUp * 0.52f, head - spineUp * 0.08f, 0.07f * bulk, 0.06f, 6, bodyF);
 
         Vec3 hUp = normalize(spineUp - f.snap * 2.5f);
-        Vec3 hF = normalize(cross(hUp, bodyR));
+        Vec3 hF = normalize(cross(hUp, baseR));
         Vec3 hR = normalize(cross(hF, hUp));
         glPushMatrix();
         multFrame(head, hR, hUp, hF);
@@ -563,15 +568,31 @@ static void drawFighter(const Fighter& f, const Appearance& L, DrawMode mode, in
         glPopMatrix();
     }
 
-    // ---- Bracos (IK) e luvas ----
+    // ---- Bracos (IK especifica por golpe) e luvas (pronacao/supinacao) ----
     for (int h = 0; h < 2; ++h) {
         float side = h == 0 ? -1.0f : 1.0f;
         const Hand& hd = f.hands[h];
         Vec3 S = f.shoulderPos(h);
         Vec3 G = hd.pos;
-        Vec3 pole = S + R * (side * 0.35f) + U * -0.5f + F * -0.15f;
+
+        // Posicao do cotovelo adaptada a biomecanica individual de cada golpe
+        float act = (hd.phase == HAND_WINDUP) ? easeInOut(hd.t)
+                  : (hd.phase == HAND_EXTEND) ? 1.0f
+                  : (hd.phase == HAND_RETRACT ? (1.0f - easeInOut(hd.t)) : 0.0f);
+        float ext = hd.extension();
+        Vec3 poleIdle = S + R * (side * 0.34f) + U * -0.52f + F * -0.15f;
+        Vec3 polePunch = poleIdle;
+        switch (hd.type) {
+            case RETO:   polePunch = S + R * (side * (0.38f + 0.16f * ext)) + U * (-0.42f + 0.14f * ext) + F * -0.05f; break;
+            case GANCHO: polePunch = S + R * (side * 0.78f) + U * 0.04f + F * 0.10f; break; // cotovelo alto horizontal
+            case UPPER:  polePunch = S + R * (side * 0.20f) + U * -0.72f + F * 0.24f; break; // cotovelo encaixado por baixo
+            case CORPO:  polePunch = S + R * (side * 0.52f) + U * -0.56f + F * 0.10f; break; // angulo diagonal nas costelas
+            default: break;
+        }
+        Vec3 pole = lerp(poleIdle, polePunch, act);
         Vec3 E = solveElbow(S, G, 0.31f * std::sqrt(bulk), 0.30f, pole);
-        Vec3 wrist = G - normalize(G - E) * 0.13f;
+        Vec3 armDir = normalize(G - E);
+        Vec3 wrist = G - armDir * 0.13f;
         mat(sk[0], sk[1], sk[2], 0.08f, 8);
         if (mode == DRAW_FULL) {   // deltoide
             glPushMatrix(); translate(S); blob(0.074f * bulk, 0.07f * bulk, 0.074f * bulk, 7, 4, 50 + h, 0.03f); glPopMatrix();
@@ -584,30 +605,51 @@ static void drawFighter(const Fighter& f, const Appearance& L, DrawMode mode, in
             mittPad(G, -F, h == litMitt);
             continue;
         }
-        // Brilho de "telegrafo" durante o preparo + brilho vermelho da furia
+
+        // Rotacao do punho/luva individual de cada golpe (pronacao no direto, giro no gancho, supinacao no uppercut)
+        Vec3 inward = R * (-side), outward = R * side;
+        Vec3 upIdle = normalize(spineUp + inward * 0.16f);
+        Vec3 upPunch = upIdle;
+        switch (hd.type) {
+            case RETO:   upPunch = normalize(spineUp * 0.30f + inward * 0.95f); break;
+            case GANCHO: upPunch = normalize(spineUp * 0.52f + inward * 0.85f); break;
+            case UPPER:  upPunch = normalize(-F * 0.82f + outward * 0.48f - spineUp * 0.25f); break;
+            case CORPO:  upPunch = normalize(spineUp * 0.62f + outward * 0.55f - F * 0.45f); break;
+            default: break;
+        }
+        Vec3 upHint = normalize(lerp(upIdle, upPunch, ext));
+        if (length(cross(armDir, upHint)) < 0.25f) upHint = spineUp;
+
+        // Diferenciacao nitida de cores nas luvas do adversario para indicar o golpe pretendido
+        float gCol[3] = { L.gloves[0], L.gloves[1], L.gloves[2] };
         float er = 0, eg = 0, eb = 0;
-        if (hd.phase == HAND_WINDUP && !hd.feint) {
-            float tr, tg, tb; telegraphColor(hd.type, tr, tg, tb);
-            float k = (0.25f + 0.45f * hd.t) * (0.7f + 0.3f * std::sin(gTime * 40));
-            er = tr * k; eg = tg * k; eb = tb * k;
-        } else if (hd.phase == HAND_WINDUP && hd.feint) {
-            er = eg = eb = 0.25f;   // finta tambem brilha (para enganar!)
+        if (!f.isPlayer && (hd.phase == HAND_WINDUP || (hd.phase == HAND_EXTEND && hd.t < 0.25f))) {
+            float tr, tg, tb;
+            telegraphColor(hd.type, tr, tg, tb);
+            float w = (hd.phase == HAND_WINDUP) ? (0.55f + 0.45f * hd.t) : (1.0f - hd.t / 0.25f);
+            float pulse = 0.82f + 0.18f * std::sin(gTime * 28.0f);
+            float blend = clampf(0.88f * w, 0.0f, 0.90f);
+            gCol[0] = lerpf(gCol[0], tr, blend);
+            gCol[1] = lerpf(gCol[1], tg, blend);
+            gCol[2] = lerpf(gCol[2], tb, blend);
+            float em = (0.38f + 0.42f * w) * pulse;
+            er = tr * em; eg = tg * em; eb = tb * em;
         }
         if (f.furyTimer > 0) { er += 0.45f; eg += 0.05f; }
-        glove(G, G - E, spineUp, side, L.gloves, er, eg, eb);
+        glove(G, armDir, upHint, side, gCol, er, eg, eb);
     }
     if (cull) glEnable(GL_CULL_FACE);
 }
 
 // ---------------------------------------------------------------------------
-// SACO DE PANCADAS
+// SACO DECORATIVO DA ACADEMIA
 // ---------------------------------------------------------------------------
-static void drawBag(const Bag& b) {
-    Vec3 c = b.center(), ax = b.axis();
-    Vec3 top = c + ax * 0.55f, bot = c - ax * 0.55f;
+static void drawDecoBag() {
+    Vec3 anchor(-4.5f, 4.0f, -3.5f), c(-4.5f, 1.35f, -3.5f);
+    Vec3 top = c + Vec3(0, 0.55f, 0), bot = c - Vec3(0, 0.55f, 0);
     mat(0.6f, 0.6f, 0.65f, 0.9f, 80);
-    limb(b.anchor, top + ax * 0.12f, 0.012f, 0.012f, 6);   // corrente
-    for (int s = -1; s <= 1; s += 2) limb(top + ax * 0.12f, top + Vec3((float)s * 0.18f, 0, 0), 0.008f, 0.008f, 5);
+    limb(anchor, top + Vec3(0, 0.12f, 0), 0.012f, 0.012f, 6);
+    for (int s = -1; s <= 1; s += 2) limb(top + Vec3(0, 0.12f, 0), top + Vec3((float)s * 0.18f, 0, 0), 0.008f, 0.008f, 5);
     tex(TEX_BAG);
     mat(0.55f, 0.12f, 0.1f, 0.35f, 25);
     limb(bot, top, 0.26f, 0.26f, 22);
@@ -809,64 +851,7 @@ static void drawGymProps() {
         gluCylinder(Q, 0.22f, 0.22f, 0.06f, 20, 1); gluDisk(Q, 0.02f, 0.22f, 20, 1); glPopMatrix();
     }
     // Saco decorativo
-    Bag deco; deco.anchor = Vec3(-4.5f, 4.0f, -3.5f); deco.L = 3.6f;
-    drawBag(deco);
-}
-
-// ---------------------------------------------------------------------------
-// RUA (treino de corrida)
-// ---------------------------------------------------------------------------
-static float h1(int i) { unsigned u = (unsigned)i * 2654435761u; u ^= u >> 13; return (u & 1023) / 1023.0f; }
-
-static void drawRunWorld(const Game& g, bool shadowOnly) {
-    float zNear = -g.runPos + 6, zFar = -g.runPos - 95;
-    // postes
-    for (int i = (int)(-zNear / 12) - 1; i < (int)(-zFar / 12) + 1; ++i) {
-        float z = -i * 12.0f;
-        for (int s = -1; s <= 1; s += 2) {
-            mat(0.3f, 0.3f, 0.32f, 0.6f, 50);
-            limb(Vec3(s * 3.7f, 0, z), Vec3(s * 3.7f, 4.5f, z), 0.07f, 0.05f, 8);
-            limb(Vec3(s * 3.7f, 4.5f, z), Vec3(s * 2.9f, 4.6f, z), 0.04f, 0.04f, 6);
-            if (!shadowOnly) mat(1, 1, 0.8f, 0, 1, 0.8f, 0.8f, 0.6f);
-            glPushMatrix(); glTranslatef(s * 2.9f, 4.5f, z); glScalef(0.25f, 0.08f, 0.15f); sphere(1, 10, 6); glPopMatrix();
-        }
-    }
-    // arvores
-    for (int i = (int)(-zNear / 8) - 1; i < (int)(-zFar / 8) + 1; ++i) {
-        float z = -i * 8.0f - 4.0f;
-        for (int s = -1; s <= 1; s += 2) {
-            float x = s * (6.0f + h1(i * 2 + (s > 0)) * 5.0f);
-            float hgt = 2.5f + h1(i * 7 + (s > 0)) * 2.0f;
-            mat(0.35f, 0.22f, 0.1f, 0.1f, 8);
-            limb(Vec3(x, 0, z), Vec3(x, hgt * 0.5f, z), 0.15f, 0.12f, 8);
-            mat(0.15f, 0.45f + h1(i) * 0.2f, 0.15f, 0.1f, 8);
-            glPushMatrix(); glTranslatef(x, hgt * 0.4f, z); glRotatef(-90, 1, 0, 0); glutSolidCone(1.3f, hgt, 14, 4); glPopMatrix();
-        }
-    }
-    // casas ao longe
-    for (int i = (int)(-zNear / 15) - 1; i < (int)(-zFar / 15) + 1; ++i) {
-        float z = -i * 15.0f;
-        for (int s = -1; s <= 1; s += 2) {
-            float w = 6 + h1(i * 3 + s) * 4, hh = 4 + h1(i * 5 + s) * 6;
-            mat(0.6f + h1(i * 11 + s) * 0.35f, 0.5f + h1(i * 13 + s) * 0.3f, 0.45f + h1(i * 17 + s) * 0.3f, 0.05f, 4);
-            glPushMatrix(); glTranslatef(s * 20.0f, hh / 2, z); box(w, hh, 10); glPopMatrix();
-        }
-    }
-}
-
-static void drawRunGround(const Game& g) {
-    float zNear = -g.runPos + 6, zFar = -g.runPos - 95;
-    glEnable(GL_STENCIL_TEST);
-    glStencilFunc(GL_ALWAYS, 1, 0xFF);
-    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-    tex(TEX_ROAD);
-    mat(1, 1, 1, 0.05f, 4);
-    gridFloor(-3, zFar, 3, zNear, 0, 20, 0, zFar / 6.0f, 1, zNear / 6.0f);
-    tex(TEX_GRASS);
-    gridFloor(-40, zFar, -3, zNear, 0, 10, 0, zFar / 4.0f, 9, zNear / 4.0f);
-    gridFloor(3, zFar, 40, zNear, 0, 10, 0, zFar / 4.0f, 9, zNear / 4.0f);
-    notex();
-    glDisable(GL_STENCIL_TEST);
+    drawDecoBag();
 }
 
 // ---------------------------------------------------------------------------
@@ -912,20 +897,11 @@ static void setLight(GLenum L, const Vec3& pos, float w, float r, float g, float
     glEnable(L);
 }
 
-static Vec3 setupLights(const Game& g, int sceneKind) {
+static Vec3 setupLights(const Game& g, bool gym) {
     glEnable(GL_LIGHTING);
     glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE);
     Vec3 mainPos;
     for (int i = 0; i < 4; ++i) glDisable(GL_LIGHT0 + i);
-    if (sceneKind == 2) {   // rua: sol
-        GLfloat amb[4] = { 0.38f, 0.38f, 0.42f, 1 };
-        glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
-        mainPos = Vec3(0.35f, 1.0f, 0.25f);
-        setLight(GL_LIGHT0, mainPos, 0, 0.95f, 0.9f, 0.8f, 0.5f);
-        glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, 180);
-        return mainPos;
-    }
-    bool gym = sceneKind == 1;
     GLfloat amb[4] = { gym ? 0.24f : 0.13f, gym ? 0.23f : 0.13f, gym ? 0.22f : 0.17f, 1 };
     glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
     // LIGHT0: holofote principal sobre o ringue
@@ -1009,14 +985,11 @@ void render(const Game& g) {
     }
     gScaleX = g.winW / (float)vw;
     gScaleY = g.winH / (float)vh;
-    bool run = (g.state == GS_TRAIN && g.train == TR_RUN);
-    bool gym = (g.state == GS_HUB || g.state == GS_TRAIN || g.state == GS_TRAIN_RESULT) && !run;
-    int kind = run ? 2 : (gym ? 1 : 0);
+    bool gym = (g.state == GS_TRAIN || g.state == GS_TRAIN_RESULT);
     bool firstPerson = (g.state == GS_FIGHT || g.state == GS_TRAIN);
 
     float sky[3] = { 0.03f, 0.03f, 0.05f };
     if (gym) { sky[0] = 0.08f; sky[1] = 0.08f; sky[2] = 0.09f; }
-    if (run) { sky[0] = 0.55f; sky[1] = 0.74f; sky[2] = 0.95f; }
     glClearColor(sky[0], sky[1], sky[2], 1);
     glClearStencil(0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
@@ -1041,66 +1014,53 @@ void render(const Game& g) {
     glCullFace(GL_BACK);
     glDisable(GL_CULL_FACE);
 
-    // Neblina (atmosfera da arena, profundidade da rua)
+    // Neblina (atmosfera da arena e da academia)
     if (g.fog) {
         glEnable(GL_FOG);
         GLfloat fc[4] = { sky[0], sky[1], sky[2], 1 };
         glFogfv(GL_FOG_COLOR, fc);
-        if (run) { glFogi(GL_FOG_MODE, GL_LINEAR); glFogf(GL_FOG_START, 25); glFogf(GL_FOG_END, 95); }
-        else { glFogi(GL_FOG_MODE, GL_EXP2); glFogf(GL_FOG_DENSITY, gym ? 0.03f : 0.045f); }
+        glFogi(GL_FOG_MODE, GL_EXP2);
+        glFogf(GL_FOG_DENSITY, gym ? 0.03f : 0.045f);
     } else glDisable(GL_FOG);
 
-    Vec3 mainLight = setupLights(g, kind);
+    Vec3 mainLight = setupLights(g, gym);
     if (!g.lighting) glDisable(GL_LIGHTING);
 
     // ---------------- Cenario ----------------
-    if (run) {
-        drawRunGround(g);
-        drawRunWorld(g, false);
-        if (g.shadows) {
-            GLfloat L[4] = { mainLight.x, mainLight.y, mainLight.z, 0 };   // luz direcional (sol)
-            beginShadow(L, 0.35f);
-            drawRunWorld(g, true);
-            endShadow(g.lighting);
-        }
-    } else {
-        tex(gym ? TEX_WOOD : TEX_CONCRETE);
-        mat(gym ? 0.9f : 0.6f, gym ? 0.9f : 0.6f, gym ? 0.9f : 0.65f, 0.05f, 4);
-        gridFloor(-20, -20.6f, 20, 19.4f, -1.0f, 30, 0, 0, 12, 12);
-        notex();
-        drawRing(true);
-        if (gym) drawGymProps();
-        else {
-            int d = 0, t = 0;
-            drawCrowd(g, d, t);
-            const_cast<Game&>(g).crowdDrawn = d;   // estatistica para o HUD de depuracao
-            const_cast<Game&>(g).crowdTotal = t;
-        }
-        drawTruss(g, gym);
-
-        // ---------------- Sombras ----------------
-        bool showOpp = !(g.state == GS_TRAIN && g.train == TR_BAG) && g.state != GS_HUB && g.state != GS_TRAIN_RESULT;
-        bool showPlayer = firstPerson;
-        if (g.shadows) {
-            GLfloat L[4] = { mainLight.x, mainLight.y, mainLight.z, 1 };
-            beginShadow(L, 0.5f);
-            if (showOpp) drawFighter(g.opp, g.oppLook(), DRAW_FULL, g.litMittHand());
-            if (showPlayer) drawFighter(g.player, Game::playerLook(), DRAW_FULL);
-            if (g.state == GS_TRAIN && g.train == TR_BAG) drawBag(g.bag);
-            endShadow(g.lighting);
-        }
-
-        // ---------------- Personagens ----------------
-        glEnable(GL_CULL_FACE);
-        if (showOpp) drawFighter(g.opp, g.oppLook(), DRAW_FULL, g.litMittHand());
-        if (g.state == GS_TRAIN && g.train == TR_BAG) drawBag(g.bag);
-        glDisable(GL_CULL_FACE);
-        if (showPlayer) {
-            // Primeira pessoa: so os bracos e luvas do jogador
-            drawFighter(g.player, Game::playerLook(), DRAW_ARMS);
-        }
-        if (g.cones && g.lighting) drawLightCones(gym);
+    tex(gym ? TEX_WOOD : TEX_CONCRETE);
+    mat(gym ? 0.9f : 0.6f, gym ? 0.9f : 0.6f, gym ? 0.9f : 0.65f, 0.05f, 4);
+    gridFloor(-20, -20.6f, 20, 19.4f, -1.0f, 30, 0, 0, 12, 12);
+    notex();
+    drawRing(true);
+    if (gym) drawGymProps();
+    else {
+        int d = 0, t = 0;
+        drawCrowd(g, d, t);
+        const_cast<Game&>(g).crowdDrawn = d;   // estatistica para o HUD de depuracao
+        const_cast<Game&>(g).crowdTotal = t;
     }
+    drawTruss(g, gym);
+
+    // ---------------- Sombras ----------------
+    bool showOpp = g.state != GS_TRAIN_RESULT;
+    bool showPlayer = firstPerson;
+    if (g.shadows) {
+        GLfloat L[4] = { mainLight.x, mainLight.y, mainLight.z, 1 };
+        beginShadow(L, 0.5f);
+        if (showOpp) drawFighter(g.opp, g.oppLook(), DRAW_FULL, g.litMittHand());
+        if (showPlayer) drawFighter(g.player, Game::playerLook(), DRAW_FULL);
+        endShadow(g.lighting);
+    }
+
+    // ---------------- Personagens ----------------
+    glEnable(GL_CULL_FACE);
+    if (showOpp) drawFighter(g.opp, g.oppLook(), DRAW_FULL, g.litMittHand());
+    glDisable(GL_CULL_FACE);
+    if (showPlayer) {
+        // Primeira pessoa: so os bracos e luvas do jogador
+        drawFighter(g.player, Game::playerLook(), DRAW_ARMS);
+    }
+    if (g.cones && g.lighting) drawLightCones(gym);
 
     // ---------------- Particulas (suor) ----------------
     if (!g.particles.empty()) {

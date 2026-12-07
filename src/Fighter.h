@@ -33,7 +33,7 @@ struct Hand {
     PunchType type = RETO;
     float t = 0;
     float dWindup = 0.1f, dExtend = 0.15f, dRetract = 0.16f;
-    Vec3 pos, prevPos, start, ctrl, end, retractFrom, windFrom;
+    Vec3 pos, prevPos, start, ctrl, end, retractFrom, retractCtrl, windFrom;
     bool resolved = false;   // golpe ja acertou/bloqueou algo
     bool counter = false;    // lancado durante janela de contra-ataque
     bool fury = false;       // lancado em modo furia
@@ -56,16 +56,19 @@ struct FighterEvent {
 
 struct Fighter {
     std::string name;
+    bool isPlayer = false; // jogador: permanece 100% imovel sem entrada do usuario
     Vec3 base;            // posicao dos pes
     float facing = -1;    // -1: olha para -Z (jogador) ; +1: olha para +Z (adversario)
     float bulk = 1.0f;    // porte fisico (visual)
     float tracking = 0.0f; // 0..1: quanto o golpe corrige a mira durante o preparo
 
-    // Atributos (1..10, fracionarios como no Punch Club)
+    // Atributos (1..10)
     float forca = 2, agilidade = 2, resistencia = 2;
 
-    float hp = 100, maxHp = 100;
+    float hp = 200, maxHp = 200;
     float stamina = 100, maxStamina = 100;
+    bool exhausted = false;       // chegou a zero de estamina: bloqueia golpes ate recuperar o minimo
+    float staminaDelay = 0;       // pausa antes de voltar a regenerar estamina
     float fury = 0;               // 0..100
     float furyTimer = 0;          // > 0: modo furia ativo
 
@@ -119,6 +122,8 @@ struct Fighter {
 
     // ---- pontos do corpo (mundo) ----
     float lungeAmount() const;
+    float punchDip() const;
+    float torsoTwist() const;
     Vec3 headPos() const;
     Vec3 torsoPos() const;
     Vec3 shoulderPos(int h) const;
@@ -127,9 +132,12 @@ struct Fighter {
 
     // ---- acoes ----
     bool canAct() const { return status == ST_ACTIVE && stunTimer <= 0; }
-    float speedFactor() const { return 1.25f - agilidade * 0.05f; }
+    bool isStaminaDepleted() const { return stamina <= 0.01f || exhausted; }
+    bool cannotDealDamage(int h) const { return isPlayer && (exhausted || (stamina <= 0.01f && hands[h].tired)); }
+    float speedFactor() const { return 1.22f - agilidade * 0.035f; }
     static float baseDamage(PunchType t);
     static float staminaCost(PunchType t);
+    void drainStamina(float amount, bool latchExhausted = true);
     bool startPunch(int h, PunchType t, float windupOverride = -1, bool feint = false);
     void beginRetract(int h);
     void setGuard(GuardMode m);

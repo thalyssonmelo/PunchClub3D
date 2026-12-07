@@ -71,6 +71,7 @@ private:
     bool counterQueued = false;
     float pressure = 0;     // quantos golpes o jogador tem jogado recentemente
     float recentHits = 0;   // quantos golpes a IA levou recentemente
+    float bodyRatio = 0.15f; // frequencia recente de golpes no corpo do jogador
 
     // Aprendizado
     int markov[9][8] = {};        // [golpe anterior (8 = inicio)][proximo golpe]
@@ -80,6 +81,7 @@ private:
     int myAttacks = 0, playerCounters = 0;
     int curPred = -1; float curPredProb = 0; int curPredSamples = 0; // previsao feita ANTES do golpe atual
 
+    GuardMode preferredGuard() const;
     PunchType chooseType(const Fighter& me, const Fighter& player) const;
     void buildCombo(const Fighter& me, const Fighter& player);
     void react(Fighter& me, const Fighter& player, int hand, PunchType t);

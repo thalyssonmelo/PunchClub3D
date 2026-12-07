@@ -49,35 +49,42 @@ HitResult applyHit(Fighter& att, int h, Fighter& def, const HitInfo& hi) {
     att.beginRetract(h);
 
     float base = Fighter::baseDamage(hd.type);
-    float dmg = base * (0.6f + att.forca * 0.08f) * 0.85f;
-    if (hd.tired) dmg *= 0.55f;
-    if (hd.counter) dmg *= 1.6f;
-    if (hd.fury) dmg *= 1.5f;
-    if (def.exposedTimer > 0) dmg *= 1.25f;
-    if (hi.kind == HIT_HEAD && hd.type == UPPER && def.duck > 0.5f) dmg *= 1.3f; // abaixou em cima do upper
-    dmg *= randf(0.9f, 1.1f);
+    bool zeroDmg = att.cannotDealDamage(h);
+    float dmg = zeroDmg ? 0.0f : base * (0.55f + att.forca * 0.065f) * 0.80f;
+    if (!att.isPlayer && hd.tired) dmg *= 0.45f;
+    if (hd.counter) dmg *= 1.45f;
+    if (hd.fury) dmg *= 1.35f;
+    if (def.exposedTimer > 0) dmg *= 1.20f;
+    if (hi.kind == HIT_HEAD && hd.type == UPPER && def.duck > 0.5f) dmg *= 1.25f; // abaixou em cima do upper
+    dmg *= randf(0.92f, 1.08f);
     Vec3 dir = normalize(hd.end - hd.start);
 
     if (hi.kind == HIT_BLOCK) {
         def.blockedHits++;
-        if (def.guardRaisedTime < 0.18f) {
+        if (def.guardRaisedTime < 0.18f && !zeroDmg) {
             // BLOQUEIO PERFEITO (aparar): guarda levantada no ultimo instante
             r.perfectBlock = true;
-            att.stunTimer = std::max(att.stunTimer, 0.45f);
-            def.counterTimer = 0.6f;
-            def.fury = std::min(100.0f, def.fury + 10);
-        } else {
-            r.damage = dmg * 0.12f;
-            def.hp -= r.damage;
-            def.stamina -= (hd.type == UPPER) ? 16.0f : 5.0f + base * 0.5f;
+            att.stunTimer = std::max(att.stunTimer, 0.48f);
+            def.counterTimer = 0.65f;
+            if (def.furyTimer <= 0) def.fury = std::min(100.0f, def.fury + 4.0f);
+        } else if (!zeroDmg) {
+            r.damage = dmg * 0.08f;
+            def.hp = std::max(1.0f, def.hp - r.damage);
+            def.drainStamina((hd.type == UPPER) ? 14.0f : 4.5f + base * 0.45f);
             if (def.stamina <= 0) {          // guarda quebrada por cansaco
                 def.stamina = 0;
                 r.guardBreak = true;
-                def.stunTimer = 0.8f;
+                def.stunTimer = 0.85f;
                 def.guardMode = GUARD_NONE;
             }
         }
-        def.takeSnap(dir, 0.6f);
+        def.takeSnap(dir, zeroDmg ? 0.2f : 0.6f);
+        return r;
+    }
+
+    if (zeroDmg) {
+        r.damage = 0.0f;
+        def.takeSnap(dir, 0.25f);
         return r;
     }
 
@@ -87,34 +94,34 @@ HitResult applyHit(Fighter& att, int h, Fighter& def, const HitInfo& hi) {
     def.hitFlash = 0.25f;
     att.landed++;
     att.damageDealt += dmg;
-    att.fury = std::min(100.0f, att.fury + (hd.counter ? 14.0f : 6.0f));
-    def.fury = std::min(100.0f, def.fury + 3.0f);
+    if (att.furyTimer <= 0) att.fury = std::min(100.0f, att.fury + (hd.counter ? 4.5f : 2.0f));
+    if (def.furyTimer <= 0) def.fury = std::min(100.0f, def.fury + 0.8f);
     if (hd.counter) att.counters++;
 
     // Golpe forte interrompe o preparo do defensor (levou antes de soltar o dele)
-    if (dmg >= 9.0f && def.furyTimer <= 0)
+    if (dmg >= 7.5f && def.furyTimer <= 0)
         for (int k = 0; k < 2; ++k)
             if (def.hands[k].phase == HAND_WINDUP) def.beginRetract(k);
 
     if (hi.kind == HIT_HEAD) {
-        def.takeSnap(dir + Vec3(0, 0.25f, 0), 2.5f + dmg * 0.18f);
-        if (dmg >= 13.0f || (hd.counter && hd.type != RETO)) def.stunTimer = std::max(def.stunTimer, 0.4f);
-        r.critical = hd.counter || dmg >= 15.0f;
+        def.takeSnap(dir + Vec3(0, 0.25f, 0), 2.3f + dmg * 0.18f);
+        if (dmg >= 11.0f || (hd.counter && hd.type != RETO)) def.stunTimer = std::max(def.stunTimer, 0.42f);
+        r.critical = hd.counter || dmg >= 11.5f;
     } else {
         def.takeSnap(dir, 1.0f);
-        def.stamina = std::max(0.0f, def.stamina - (10.0f + att.forca));
-        def.liverTimer = 3.0f;
+        def.drainStamina(9.0f + att.forca * 0.9f);
+        def.liverTimer = 3.5f;
     }
     return r;
 }
 
 bool applyWhiff(Fighter& att, int /*h*/, Fighter& def) {
-    att.stamina = std::max(0.0f, att.stamina - 3.0f);
-    att.exposedTimer = 0.4f;
+    att.drainStamina(3.5f);
+    att.exposedTimer = 0.48f;
     if (std::fabs(def.lean) > 0.35f || def.duck > 0.35f) {
-        def.counterTimer = 0.7f;
+        def.counterTimer = 0.72f;
         def.dodges++;
-        def.fury = std::min(100.0f, def.fury + 8.0f);
+        if (def.furyTimer <= 0) def.fury = std::min(100.0f, def.fury + 3.0f);
         return true;
     }
     return false;

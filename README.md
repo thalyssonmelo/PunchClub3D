@@ -1,13 +1,8 @@
 # Punch Club 3D
 
-**Trabalho Final de Computação Gráfica:** jogo de boxe em **primeira pessoa**, feito em C++ com OpenGL e GLUT.
+**Trabalho Final de Computação Gráfica:** jogo de boxe estratégico em **primeira pessoa**, feito em C++ com OpenGL e GLUT.
 
-A inspiração vem de dois jogos:
-
-- **Punch Club**: gerenciamento de carreira. Você treina Força, Agilidade e Resistência, trabalha, come, dorme e enfrenta uma escada de 5 adversários. Os atributos não treinados caem com o tempo.
-- **Wii Sports Boxing**: a luta em si. Os socos são esquerdo e direito, e a postura escolhe o golpe. A defesa usa guarda, esquiva lateral e abaixar.
-
-O mundo é **3D**, mas a **jogabilidade é 2D**. O combate acontece no plano entre os dois lutadores: você inclina para os lados, abaixa e soca para frente.
+O mundo é **3D**, com **jogabilidade 2D** focada em precisão, leitura visual, gerenciamento de estamina e tempo de execução no plano entre os dois lutadores: você controla guarda alta/baixa, esquiva lateral, abaixamento e quatro tipos distintos de golpes cadenciados.
 
 ![luta](screenshots/02_luta.png)
 
@@ -58,7 +53,7 @@ cmake --build build --config Release
 | Abaixar | **S** |
 | Fúria | **F** (quando a barra enche) |
 | Pausa | **P** ou **ESC** (Q sai) |
-| Dicas na tela | **H** |
+| Barra de controles | **H** |
 | Som liga/desliga | **M** |
 | Volume (geral, efeitos, torcida) | menu **Opções** ou na **pausa**: W/S escolhe, A/D ajusta (salvo em `punchclub3d_opcoes.txt`) |
 
@@ -80,8 +75,8 @@ cmake --build build --config Release
 
 ## Mecânicas
 
-### Golpes e defesa (com detecção de colisões real)
-Cada golpe tem **preparo, extensão e recolhimento**. Durante o preparo, a luva do adversário **brilha com a cor do golpe**: branco para direto, amarelo para gancho, vermelho para uppercut e azul para golpe no corpo. O golpe é lançado na direção onde você **estava quando o preparo começou**. Se você sair da linha a tempo, ele passa direto.
+### Golpes cadenciados e defesa (com detecção de colisões real)
+Cada golpe possui **animação biomecânica individual** (rotação de tronco, mudança de nível, posição do cotovelo via IK e pronação/supinação do punho) e cadência própria em três fases: **preparo, extensão e recolhimento**. Durante o preparo, a **única indicação** do ataque adversário é a **cor das luvas**: branco para direto, amarelo para gancho, vermelho para uppercut e azul para golpe no corpo. O golpe é lançado na direção onde você **estava quando o preparo começou**.
 
 A tabela abaixo foi gerada pelo teste automático (`make test`), que simula cada golpe contra cada postura usando as esferas de colisão:
 
@@ -92,24 +87,14 @@ A tabela abaixo foi gerada pelo teste automático (`make test`), que simula cada
 | Uppercut | acerta | **bloqueia** (gasta muito fôlego) | acerta | **esquiva** | acerta o peito |
 | Corpo | acerta | acerta | **bloqueia** | acerta | acerta |
 
-### Mecânicas novas (que não existem nos jogos originais)
-- **Contra-ataque:** se você esquivar de um golpe, abre uma janela de 0,7 s. Socos lançados nessa janela causam **x1,6** de dano. A mira fica amarela para avisar.
+### Mecânicas estratégicas
+- **Contra-ataque:** esquivar de um golpe abre uma janela de contra-ataque com dano **x1,45**. A mira fica dourada para indicar a janela.
 - **Aparar (bloqueio perfeito):** levantar a guarda menos de 0,18 s antes do impacto deixa o atacante atordoado.
-- **Exposição:** quem erra um soco fica exposto e leva **x1,25** de dano.
-- **Fôlego:** socos, esquivas e guarda gastam fôlego. Sem fôlego, os socos ficam lentos e fracos, e a guarda **quebra**. Golpes no corpo também atrapalham a recuperação do fôlego.
-- **Fúria:** a barra enche quando você acerta e esquiva. Ao ativar, o adversário entra em **câmera lenta** e seus golpes causam x1,5.
-- **Knockdown:** para levantar antes do 10, alterne **J** e **L**. Três quedas resultam em nocaute técnico. Se ninguém cair, a luta vai a 3 rounds de 90 s e termina na decisão por pontos.
-- **Fintas:** os adversários mais fortes fingem o soco para te fazer esquivar e depois batem onde você foi.
-
-### Carreira (estilo Punch Club)
-Na academia, a cada dia você escolhe o que fazer:
-
-- **Treinar Força:** mini-jogo do **saco de pancadas**. O saco é um pêndulo com física, e acertar quando ele volta na sua direção vale mais.
-- **Treinar Agilidade:** mini-jogo das **manoplas**. É preciso acertar a manopla acesa com o golpe pedido e esquivar dos ataques do treinador.
-- **Treinar Resistência:** mini-jogo de **corrida** em uma rua 3D, apertando A e D no ritmo do metrônomo.
-- Trabalhar (dinheiro), comer (energia), dormir (passa o dia; os atributos não treinados caem) e lutar.
-
-O ganho de cada treino diminui conforme o atributo sobe. O jogo é salvo automaticamente em `punchclub3d_save.txt`.
+- **Exposição:** errar um soco consome estamina e deixa quem atacou exposto (**x1,20** de dano recebido).
+- **Estamina rigorosa:** a recuperação é lenta e exige pausas entre combinações. Quando a estamina chega a **zero**, o jogador **não pode desferir golpes nem causar dano** até recuperar o fôlego mínimo, e a guarda pode quebrar sob pressão.
+- **Fúria gradual:** a barra evolui gradualmente ao conectar golpes limpos, contra-ataques, bloqueios perfeitos e esquivas. **Sofrer um knockdown zera completamente toda a fúria acumulada**, exigindo recomeçar a evolução da barra.
+- **Knockdowns progressivos e lutas equilibradas:** cada luta tem **3 rounds de 60 segundos** e vida ampliada para combates mais longos e estratégicos. Para levantar antes do 10, clique rapidamente ou pressione **J** / **L** — o **2º e o 3º knockdowns exigem significativamente mais cliques** que o primeiro, e a 4ª queda resulta em nocaute técnico.
+- **Treino exclusivo com Manoplas:** modo dedicado de treinamento com o treinador para praticar combinações, reflexos e leitura das cores das luvas.
 
 ---
 
