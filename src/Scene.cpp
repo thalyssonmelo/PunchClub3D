@@ -1,127 +1,147 @@
 // ============================================================================
-//  Scene.cpp - Tudo que e desenhado em 3D
-//
-//  Recursos de OpenGL usados aqui:
-//   - Iluminacao: holofote (spotlight) sobre o ringue, luz de preenchimento
-//     direcional, luz pontual dos flashes da plateia e materiais com brilho
-//     especular. GL_NORMALIZE por causa das escalas nao uniformes.
-//   - Sombreamento: Gouraud (GL_SMOOTH) ou flat (F4). Pisos subdivididos em
-//     grade para que a iluminacao por vertice mostre o cone do holofote.
-//   - Texturas procedurais com mipmaps, modo GL_MODULATE (textura x luz).
-//   - Sombras planares projetadas com matriz de sombra + STENCIL BUFFER
-//     (a sombra so aparece sobre a lona e sem dupla mistura).
-//   - Visibilidade: Z-buffer, back-face culling, neblina (GL_FOG) e
-//     descarte por FRUSTUM das secoes da arquibancada fora do campo de visao.
-//   - Transparencia/mistura: cones de luz aditivos e particulas.
-//   - Modelagem hierarquica: os lutadores sao montados a partir de pontos
-//     articulados (ombros, cotovelos via cinematica inversa, luvas...).
+//  Scene.cpp - Renderizacao 3D modularizada (arena, academia, lutadores, luzes)
 // ============================================================================
 #include "Scene.h"
+#include "GLInclude.h"
 #include "Game.h"
 #include "Textures.h"
-#include "GLInclude.h"
+#include <cassert>
 
 namespace Scene {
 
-static GLUquadric* Q = nullptr;
-static bool gShadow = false;          // desenhando a sombra (sem materiais)
-static GLdouble MV[16], PJ[16];
-static GLint VP[4];
-static float gTime = 0;
-static bool gPs1 = false;             // modo PS1: cena em baixa resolucao, flat, sem especular
-static float gScaleX = 1, gScaleY = 1; // viewport 3D -> pixels da janela
+namespace {
 
-void init() {
-    Q = gluNewQuadric();
-    gluQuadricNormals(Q, GLU_SMOOTH);
-    gluQuadricTexture(Q, GL_TRUE);
+constexpr float RING_X_MIN = -3.0f;
+constexpr float RING_X_MAX =  3.0f;
+constexpr float RING_Z_MIN = -3.6f;
+constexpr float RING_Z_MAX =  2.4f;
+constexpr float RING_CENTER_X =  0.0f;
+constexpr float RING_CENTER_Z = -0.6f;
+
+GLUquadric* quadricObj = nullptr;
+bool renderingShadowPass = false;
+GLdouble modelviewMatrix[16];
+GLdouble projectionMatrix[16];
+GLint viewportRect[4];
+float sceneTime = 0.0f;
+bool ps1ModeActive = false;
+float viewportToWindowScaleX = 1.0f;
+float viewportToWindowScaleY = 1.0f;
+Vec3 meshOutwardRefCenter;
+
+enum DrawMode { DRAW_FULL_BODY, DRAW_FIRST_PERSON_ARMS };
+
+// ---------------------------------------------------------------------------
+// Materiais, texturas e transformacoes de referencial
+// ---------------------------------------------------------------------------
+void applyMaterial(float r, float g, float b,
+                   float specular = 0.15f, float shininess = 16.0f,
+                   float emitR = 0.0f, float emitG = 0.0f, float emitB = 0.0f) {
+    if (renderingShadowPass) return;
+    if (ps1ModeActive) specular = 0.0f;
+
+    const GLfloat ambient[4]  = { r * 0.55f, g * 0.55f, b * 0.55f, 1.0f };
+    const GLfloat diffuse[4]  = { r, g, b, 1.0f };
+    const GLfloat specCol[4]  = { specular, specular, specular, 1.0f };
+    const GLfloat emission[4] = { emitR, emitG, emitB, 1.0f };
+
+    glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, ambient);
+    glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, diffuse);
+    glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, specCol);
+    glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, shininess);
+    glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, emission);
+    glColor3f(std::min(1.0f, r + emitR), std::min(1.0f, g + emitG), std::min(1.0f, b + emitB));
 }
 
-bool project(const Vec3& p, float& sx, float& sy) {
-    GLdouble x, y, z;
-    if (gluProject(p.x, p.y, p.z, MV, PJ, VP, &x, &y, &z) != GL_TRUE) return false;
-    sx = (float)x * gScaleX; sy = (float)y * gScaleY;
-    return z > 0 && z < 1;
+void bindSceneTexture(TexId textureId) {
+    if (!renderingShadowPass) Textures::bind(textureId);
+}
+
+void unbindSceneTexture() {
+    Textures::unbind();
+}
+
+void glTranslateVec(const Vec3& pos) {
+    glTranslatef(pos.x, pos.y, pos.z);
+}
+
+void multLocalFrame(const Vec3& origin, const Vec3& rightAxis, const Vec3& upAxis, const Vec3& forwardAxis) {
+    const GLfloat frameMatrix[16] = {
+        rightAxis.x,   rightAxis.y,   rightAxis.z,   0.0f,
+        upAxis.x,      upAxis.y,      upAxis.z,      0.0f,
+        forwardAxis.x, forwardAxis.y, forwardAxis.z, 0.0f,
+        origin.x,      origin.y,      origin.z,      1.0f
+    };
+    glMultMatrixf(frameMatrix);
 }
 
 // ---------------------------------------------------------------------------
-// Utilitarios de desenho
+// Primitivas geometricas e cinematica inversa
 // ---------------------------------------------------------------------------
-static void mat(float r, float g, float b, float spec = 0.15f, float shin = 16, float er = 0, float eg = 0, float eb = 0) {
-    if (gShadow) return;
-    if (gPs1) spec = 0;                  // o PS1 nao tinha brilho especular
-    GLfloat a[4] = { r * 0.55f, g * 0.55f, b * 0.55f, 1 }, d[4] = { r, g, b, 1 };
-    GLfloat s[4] = { spec, spec, spec, 1 }, e[4] = { er, eg, eb, 1 };
-    glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, a);
-    glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, d);
-    glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, s);
-    glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, shin);
-    glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, e);
-    glColor3f(std::min(1.0f, r + er), std::min(1.0f, g + eg), std::min(1.0f, b + eb));
-}
-static void tex(TexId t) { if (!gShadow) Textures::bind(t); }
-static void notex() { Textures::unbind(); }
-
-static void sphere(float r, int sl = 18, int st = 12) { gluSphere(Q, r, sl, st); }
-
-static void translate(const Vec3& p) { glTranslatef(p.x, p.y, p.z); }
-
-// Multiplica pela matriz de um referencial (colunas = eixos)
-static void multFrame(const Vec3& pos, const Vec3& R, const Vec3& U, const Vec3& F) {
-    GLfloat m[16] = { R.x, R.y, R.z, 0, U.x, U.y, U.z, 0, F.x, F.y, F.z, 0, pos.x, pos.y, pos.z, 1 };
-    glMultMatrixf(m);
+void drawSphere(float radius, int slices = 18, int stacks = 12) {
+    gluSphere(quadricObj, radius, slices, stacks);
 }
 
-// Cilindro (membro) ligando dois pontos
-static void limb(const Vec3& A, const Vec3& B, float rA, float rB, int slices = 12) {
-    Vec3 d = B - A;
-    float L = length(d);
-    if (L < 1e-4f) return;
-    Vec3 z = d / L;
+void drawCylinderSegment(const Vec3& startPos, const Vec3& endPos, float startRadius, float endRadius, int slices = 12) {
+    const Vec3 delta = endPos - startPos;
+    const float segmentLen = length(delta);
+    if (segmentLen < 1e-4f) return;
+
+    const Vec3 axisDir = delta / segmentLen;
     glPushMatrix();
-    translate(A);
-    Vec3 axis = cross(Vec3(0, 0, 1), z);
-    float ang = std::acos(clampf(z.z, -1, 1)) * RAD2DEG;
-    if (length(axis) < 1e-5f) { if (z.z < 0) glRotatef(180, 1, 0, 0); }
-    else glRotatef(ang, axis.x, axis.y, axis.z);
-    gluCylinder(Q, rA, rB, L, slices, 1);
+    glTranslateVec(startPos);
+
+    const Vec3 rotAxis = cross(Vec3(0.0f, 0.0f, 1.0f), axisDir);
+    const float rotAngleDeg = std::acos(clampf(axisDir.z, -1.0f, 1.0f)) * RAD2DEG;
+    if (length(rotAxis) < 1e-5f) {
+        if (axisDir.z < 0.0f) glRotatef(180.0f, 1.0f, 0.0f, 0.0f);
+    } else {
+        glRotatef(rotAngleDeg, rotAxis.x, rotAxis.y, rotAxis.z);
+    }
+    gluCylinder(quadricObj, startRadius, endRadius, segmentLen, slices, 1);
     glPopMatrix();
 }
 
-// Caixa centrada com normais e coordenadas de textura
-static void box(float sx, float sy, float sz, float rep = 1) {
-    float x = sx / 2, y = sy / 2, z = sz / 2;
+void drawCenteredBox(float sizeX, float sizeY, float sizeZ, float uvRepeat = 1.0f) {
+    const float hx = sizeX * 0.5f;
+    const float hy = sizeY * 0.5f;
+    const float hz = sizeZ * 0.5f;
+
     glBegin(GL_QUADS);
-    glNormal3f(0, 0, 1);  glTexCoord2f(0, 0); glVertex3f(-x, -y, z); glTexCoord2f(rep, 0); glVertex3f(x, -y, z); glTexCoord2f(rep, rep); glVertex3f(x, y, z); glTexCoord2f(0, rep); glVertex3f(-x, y, z);
-    glNormal3f(0, 0, -1); glTexCoord2f(0, 0); glVertex3f(x, -y, -z); glTexCoord2f(rep, 0); glVertex3f(-x, -y, -z); glTexCoord2f(rep, rep); glVertex3f(-x, y, -z); glTexCoord2f(0, rep); glVertex3f(x, y, -z);
-    glNormal3f(1, 0, 0);  glTexCoord2f(0, 0); glVertex3f(x, -y, z); glTexCoord2f(rep, 0); glVertex3f(x, -y, -z); glTexCoord2f(rep, rep); glVertex3f(x, y, -z); glTexCoord2f(0, rep); glVertex3f(x, y, z);
-    glNormal3f(-1, 0, 0); glTexCoord2f(0, 0); glVertex3f(-x, -y, -z); glTexCoord2f(rep, 0); glVertex3f(-x, -y, z); glTexCoord2f(rep, rep); glVertex3f(-x, y, z); glTexCoord2f(0, rep); glVertex3f(-x, y, -z);
-    glNormal3f(0, 1, 0);  glTexCoord2f(0, 0); glVertex3f(-x, y, z); glTexCoord2f(rep, 0); glVertex3f(x, y, z); glTexCoord2f(rep, rep); glVertex3f(x, y, -z); glTexCoord2f(0, rep); glVertex3f(-x, y, -z);
-    glNormal3f(0, -1, 0); glTexCoord2f(0, 0); glVertex3f(-x, -y, -z); glTexCoord2f(rep, 0); glVertex3f(x, -y, -z); glTexCoord2f(rep, rep); glVertex3f(x, -y, z); glTexCoord2f(0, rep); glVertex3f(-x, -y, z);
+    glNormal3f(0, 0, 1);  glTexCoord2f(0, 0); glVertex3f(-hx, -hy, hz);  glTexCoord2f(uvRepeat, 0); glVertex3f(hx, -hy, hz);  glTexCoord2f(uvRepeat, uvRepeat); glVertex3f(hx, hy, hz);  glTexCoord2f(0, uvRepeat); glVertex3f(-hx, hy, hz);
+    glNormal3f(0, 0, -1); glTexCoord2f(0, 0); glVertex3f(hx, -hy, -hz);  glTexCoord2f(uvRepeat, 0); glVertex3f(-hx, -hy, -hz); glTexCoord2f(uvRepeat, uvRepeat); glVertex3f(-hx, hy, -hz); glTexCoord2f(0, uvRepeat); glVertex3f(hx, hy, -hz);
+    glNormal3f(1, 0, 0);  glTexCoord2f(0, 0); glVertex3f(hx, -hy, hz);   glTexCoord2f(uvRepeat, 0); glVertex3f(hx, -hy, -hz); glTexCoord2f(uvRepeat, uvRepeat); glVertex3f(hx, hy, -hz); glTexCoord2f(0, uvRepeat); glVertex3f(hx, hy, hz);
+    glNormal3f(-1, 0, 0); glTexCoord2f(0, 0); glVertex3f(-hx, -hy, -hz); glTexCoord2f(uvRepeat, 0); glVertex3f(-hx, -hy, hz); glTexCoord2f(uvRepeat, uvRepeat); glVertex3f(-hx, hy, hz); glTexCoord2f(0, uvRepeat); glVertex3f(-hx, hy, -hz);
+    glNormal3f(0, 1, 0);  glTexCoord2f(0, 0); glVertex3f(-hx, hy, hz);   glTexCoord2f(uvRepeat, 0); glVertex3f(hx, hy, hz);  glTexCoord2f(uvRepeat, uvRepeat); glVertex3f(hx, hy, -hz); glTexCoord2f(0, uvRepeat); glVertex3f(-hx, hy, -hz);
+    glNormal3f(0, -1, 0); glTexCoord2f(0, 0); glVertex3f(-hx, -hy, -hz); glTexCoord2f(uvRepeat, 0); glVertex3f(hx, -hy, -hz); glTexCoord2f(uvRepeat, uvRepeat); glVertex3f(hx, -hy, hz); glTexCoord2f(0, uvRepeat); glVertex3f(-hx, -hy, hz);
     glEnd();
 }
 
-// Piso horizontal subdividido (a iluminacao por vertice precisa de vertices!)
-static void gridFloor(float x0, float z0, float x1, float z1, float y, int n, float u0, float v0, float u1, float v1) {
-    glNormal3f(0, 1, 0);
-    for (int i = 0; i < n; ++i) {
-        float za = lerpf(z0, z1, i / (float)n), zb = lerpf(z0, z1, (i + 1) / (float)n);
-        float va = lerpf(v0, v1, i / (float)n), vb = lerpf(v0, v1, (i + 1) / (float)n);
+void drawSubdividedFloor(float x0, float z0, float x1, float z1, float y, int divisions,
+                         float u0, float v0, float u1, float v1) {
+    glNormal3f(0.0f, 1.0f, 0.0f);
+    for (int row = 0; row < divisions; ++row) {
+        const float zStart = lerpf(z0, z1, row / static_cast<float>(divisions));
+        const float zEnd   = lerpf(z0, z1, (row + 1) / static_cast<float>(divisions));
+        const float vStart = lerpf(v0, v1, row / static_cast<float>(divisions));
+        const float vEnd   = lerpf(v0, v1, (row + 1) / static_cast<float>(divisions));
+
         glBegin(GL_QUAD_STRIP);
-        for (int j = 0; j <= n; ++j) {
-            float x = lerpf(x0, x1, j / (float)n), u = lerpf(u0, u1, j / (float)n);
-            glTexCoord2f(u, vb); glVertex3f(x, y, zb);
-            glTexCoord2f(u, va); glVertex3f(x, y, za);
+        for (int col = 0; col <= divisions; ++col) {
+            const float x = lerpf(x0, x1, col / static_cast<float>(divisions));
+            const float u = lerpf(u0, u1, col / static_cast<float>(divisions));
+            glTexCoord2f(u, vEnd);   glVertex3f(x, y, zEnd);
+            glTexCoord2f(u, vStart); glVertex3f(x, y, zStart);
         }
         glEnd();
     }
 }
 
-// Quad generico (4 vertices em ordem anti-horaria vista pela frente)
-static void quad(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d, float u0, float v0, float u1, float v1) {
-    Vec3 n = normalize(cross(b - a, d - a));
+void drawTexturedQuad(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
+                      float u0, float v0, float u1, float v1) {
+    const Vec3 normal = normalize(cross(b - a, d - a));
     glBegin(GL_QUADS);
-    glNormal3f(n.x, n.y, n.z);
+    glNormal3f(normal.x, normal.y, normal.z);
     glTexCoord2f(u0, v0); glVertex3f(a.x, a.y, a.z);
     glTexCoord2f(u1, v0); glVertex3f(b.x, b.y, b.z);
     glTexCoord2f(u1, v1); glVertex3f(c.x, c.y, c.z);
@@ -129,958 +149,1246 @@ static void quad(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d, flo
     glEnd();
 }
 
-// Matriz que projeta a geometria no plano a partir da posicao da luz
-static void shadowMatrix(GLfloat m[16], const GLfloat plane[4], const GLfloat light[4]) {
-    float d = plane[0] * light[0] + plane[1] * light[1] + plane[2] * light[2] + plane[3] * light[3];
-    for (int c = 0; c < 4; ++c)
-        for (int r = 0; r < 4; ++r)
-            m[c * 4 + r] = (r == c ? d : 0.0f) - light[r] * plane[c];
+void buildPlanarShadowMatrix(GLfloat outMatrix[16], const GLfloat planeEq[4], const GLfloat lightHomog[4]) {
+    const float dotLightPlane = planeEq[0] * lightHomog[0] + planeEq[1] * lightHomog[1] +
+                                planeEq[2] * lightHomog[2] + planeEq[3] * lightHomog[3];
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            outMatrix[col * 4 + row] = (row == col ? dotLightPlane : 0.0f) - lightHomog[row] * planeEq[col];
+        }
+    }
 }
 
-// Cinematica inversa de 2 ossos (ombro-cotovelo-mao)
-static Vec3 solveElbow(const Vec3& S, const Vec3& T, float a, float b, const Vec3& pole) {
-    Vec3 d = T - S;
-    float L = length(d);
-    Vec3 dir = L > 1e-5f ? d / L : Vec3(0, 0, 1);
-    L = clampf(L, std::fabs(a - b) + 0.01f, a + b - 0.001f);
-    float cosA = clampf((a * a + L * L - b * b) / (2 * a * L), -1, 1);
-    float sinA = std::sqrt(std::max(0.0f, 1 - cosA * cosA));
-    Vec3 p = pole - S;
-    Vec3 perp = normalize(p - dir * dot(p, dir));
-    if (length(perp) < 0.5f) perp = normalize(cross(dir, Vec3(1, 0, 0)));
-    return S + dir * (a * cosA) + perp * (a * sinA);
+// Cinematica inversa analitica de 2 segmentos (ombro->cotovelo->punho ou quadril->joelho->tornozelo)
+Vec3 solveTwoBoneJoint(const Vec3& rootPos, const Vec3& targetPos, float upperLen, float lowerLen, const Vec3& poleHint) {
+    const Vec3 toTarget = targetPos - rootPos;
+    float targetDist = length(toTarget);
+    const Vec3 dir = (targetDist > 1e-5f) ? (toTarget / targetDist) : Vec3(0.0f, 0.0f, 1.0f);
+
+    targetDist = clampf(targetDist, std::fabs(upperLen - lowerLen) + 0.01f, upperLen + lowerLen - 0.001f);
+    const float cosAngle = clampf((upperLen * upperLen + targetDist * targetDist - lowerLen * lowerLen) / (2.0f * upperLen * targetDist), -1.0f, 1.0f);
+    const float sinAngle = std::sqrt(std::max(0.0f, 1.0f - cosAngle * cosAngle));
+
+    const Vec3 toPole = poleHint - rootPos;
+    Vec3 bendDir = normalize(toPole - dir * dot(toPole, dir));
+    if (length(bendDir) < 0.5f) {
+        bendDir = normalize(cross(dir, Vec3(1.0f, 0.0f, 0.0f)));
+    }
+    return rootPos + dir * (upperLen * cosAngle) + bendDir * (upperLen * sinAngle);
 }
 
 // ---------------------------------------------------------------------------
-// MALHAS LOW-POLY (modelagem facetada feita a mao)
-// Cada triangulo recebe a normal da PROPRIA face, entao o modelo fica
-// facetado mesmo com Gouraud. A normal e orientada para fora comparando com
-// o centro da peca (gC), assim a ordem dos vertices nao importa.
+// Construcao de malhas facetadas low-poly (zero alocacao dinamica por quadro)
 // ---------------------------------------------------------------------------
-static Vec3 gC;
+void emitOutwardTriangle(Vec3 a, Vec3 b, Vec3 c) {
+    Vec3 normal = cross(b - a, c - a);
+    const float normLen = length(normal);
+    if (normLen < 1e-9f) return;
 
-static void tri(Vec3 a, Vec3 b, Vec3 c) {
-    Vec3 n = cross(b - a, c - a);
-    float L = length(n);
-    if (L < 1e-9f) return;
-    n = n / L;
-    if (dot(n, (a + b + c) / 3.0f - gC) < 0) { n = -n; std::swap(b, c); }
-    glNormal3f(n.x, n.y, n.z);
-    glVertex3f(a.x, a.y, a.z); glVertex3f(b.x, b.y, b.z); glVertex3f(c.x, c.y, c.z);
+    normal = normal / normLen;
+    if (dot(normal, (a + b + c) / 3.0f - meshOutwardRefCenter) < 0.0f) {
+        normal = -normal;
+        std::swap(b, c);
+    }
+    glNormal3f(normal.x, normal.y, normal.z);
+    glVertex3f(a.x, a.y, a.z);
+    glVertex3f(b.x, b.y, b.z);
+    glVertex3f(c.x, c.y, c.z);
 }
-static void quad4(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d, bool flip) {
-    if (flip) { tri(a, b, d); tri(b, c, d); } else { tri(a, b, c); tri(a, c, d); }
+
+void emitFacetedQuad(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d, bool flipDiagonal) {
+    if (flipDiagonal) {
+        emitOutwardTriangle(a, b, d);
+        emitOutwardTriangle(b, c, d);
+    } else {
+        emitOutwardTriangle(a, b, c);
+        emitOutwardTriangle(a, c, d);
+    }
 }
-// Ruido deterministico: os vertices "tortos" nao tremem de um quadro para o outro
-static float h3(int a, int b, int c) {
-    unsigned u = (unsigned)a * 73856093u ^ (unsigned)b * 19349663u ^ (unsigned)c * 83492791u;
+
+float deterministicHash3(int a, int b, int c) {
+    unsigned u = static_cast<unsigned>(a) * 73856093u ^
+                 static_cast<unsigned>(b) * 19349663u ^
+                 static_cast<unsigned>(c) * 83492791u;
     u = (u ^ (u >> 13)) * 1274126177u;
-    return ((u ^ (u >> 16)) & 1023) / 1023.0f;
+    return ((u ^ (u >> 16)) & 1023u) / 1023.0f;
 }
 
-// Anel de 8 vertices simetrico: frente, frente-dir, dir, tras-dir, tras (+ espelhos)
-struct Ring { Vec3 v[8]; };
-static Ring ring(const Vec3& fc, const Vec3& fr, const Vec3& r, const Vec3& br, const Vec3& bc) {
-    Ring o;
-    o.v[0] = fc; o.v[1] = fr; o.v[2] = r; o.v[3] = br; o.v[4] = bc;
-    o.v[5] = Vec3(-br.x, br.y, br.z); o.v[6] = Vec3(-r.x, r.y, r.z); o.v[7] = Vec3(-fr.x, fr.y, fr.z);
-    return o;
+struct OctRing { Vec3 v[8]; };
+
+OctRing makeSymmetricRing(const Vec3& frontCenter, const Vec3& frontRight, const Vec3& right,
+                          const Vec3& backRight, const Vec3& backCenter) {
+    OctRing ring;
+    ring.v[0] = frontCenter;
+    ring.v[1] = frontRight;
+    ring.v[2] = right;
+    ring.v[3] = backRight;
+    ring.v[4] = backCenter;
+    ring.v[5] = Vec3(-backRight.x, backRight.y, backRight.z);
+    ring.v[6] = Vec3(-right.x, right.y, right.z);
+    ring.v[7] = Vec3(-frontRight.x, frontRight.y, frontRight.z);
+    return ring;
 }
-static Ring scaled(const Ring& in, float sx, float sy, float sz) {
-    Ring o;
-    for (int i = 0; i < 8; ++i) o.v[i] = Vec3(in.v[i].x * sx, in.v[i].y * sy, in.v[i].z * sz);
-    return o;
+
+OctRing scaleRing(const OctRing& input, float sx, float sy, float sz) {
+    OctRing out;
+    for (int i = 0; i < 8; ++i) {
+        out.v[i] = Vec3(input.v[i].x * sx, input.v[i].y * sy, input.v[i].z * sz);
+    }
+    return out;
 }
-// Liga aneis consecutivos (e fecha com um vertice no topo/fundo, se houver)
-static void loft(const Ring* rings, int n, const Vec3* top, const Vec3* bottom, const Vec3& center) {
-    gC = center;
+
+OctRing makeOvalRing(float y, float radiusX, float radiusZFront, float radiusZBack) {
+    return makeSymmetricRing(
+        Vec3(0.0f, y, radiusZFront),
+        Vec3(radiusX * 0.68f, y, radiusZFront * 0.8f),
+        Vec3(radiusX, y, 0.0f),
+        Vec3(radiusX * 0.72f, y, -radiusZBack * 0.78f),
+        Vec3(0.0f, y, -radiusZBack)
+    );
+}
+
+void loftRings(const OctRing* rings, int ringCount, const Vec3* topCap, const Vec3* bottomCap, const Vec3& center) {
+    meshOutwardRefCenter = center;
     glBegin(GL_TRIANGLES);
-    for (int r = 0; r + 1 < n; ++r)
+    for (int r = 0; r + 1 < ringCount; ++r) {
         for (int i = 0; i < 8; ++i) {
-            int j = (i + 1) % 8;
-            quad4(rings[r].v[i], rings[r].v[j], rings[r + 1].v[j], rings[r + 1].v[i], ((i + r) & 1) != 0);
+            const int next = (i + 1) % 8;
+            emitFacetedQuad(rings[r].v[i], rings[r].v[next], rings[r + 1].v[next], rings[r + 1].v[i], ((i + r) & 1) != 0);
         }
-    if (top) for (int i = 0; i < 8; ++i) tri(*top, rings[0].v[i], rings[0].v[(i + 1) % 8]);
-    if (bottom) for (int i = 0; i < 8; ++i) tri(*bottom, rings[n - 1].v[(i + 1) % 8], rings[n - 1].v[i]);
+    }
+    if (topCap) {
+        for (int i = 0; i < 8; ++i) emitOutwardTriangle(*topCap, rings[0].v[i], rings[0].v[(i + 1) % 8]);
+    }
+    if (bottomCap) {
+        for (int i = 0; i < 8; ++i) emitOutwardTriangle(*bottomCap, rings[ringCount - 1].v[(i + 1) % 8], rings[ringCount - 1].v[i]);
+    }
     glEnd();
 }
-// Faixa aberta usando so os indices pedidos (ex.: so a frente do rosto, para a barba)
-static void loftPart(const Ring* rings, int n, const int* idx, int m, const Vec3* bottom, const Vec3& center) {
-    gC = center;
+
+void loftPartialRings(const OctRing* rings, int ringCount, const int* vertexIndices, int indexCount,
+                      const Vec3* bottomCap, const Vec3& center) {
+    meshOutwardRefCenter = center;
     glBegin(GL_TRIANGLES);
-    for (int r = 0; r + 1 < n; ++r)
-        for (int k = 0; k + 1 < m; ++k)
-            quad4(rings[r].v[idx[k]], rings[r].v[idx[k + 1]], rings[r + 1].v[idx[k + 1]], rings[r + 1].v[idx[k]], ((k + r) & 1) != 0);
-    if (bottom) for (int k = 0; k + 1 < m; ++k) tri(*bottom, rings[n - 1].v[idx[k + 1]], rings[n - 1].v[idx[k]]);
+    for (int r = 0; r + 1 < ringCount; ++r) {
+        for (int k = 0; k + 1 < indexCount; ++k) {
+            emitFacetedQuad(rings[r].v[vertexIndices[k]], rings[r].v[vertexIndices[k + 1]],
+                            rings[r + 1].v[vertexIndices[k + 1]], rings[r + 1].v[vertexIndices[k]],
+                            ((k + r) & 1) != 0);
+        }
+    }
+    if (bottomCap) {
+        for (int k = 0; k + 1 < indexCount; ++k) {
+            emitOutwardTriangle(*bottomCap, rings[ringCount - 1].v[vertexIndices[k + 1]], rings[ringCount - 1].v[vertexIndices[k]]);
+        }
+    }
     glEnd();
 }
 
-// Elipsoide facetado com aneis alternados (faces triangulares) e leve
-// irregularidade nos vertices, como um modelo low-poly feito a mao
-static void blob(float rx, float ry, float rz, int sl, int st, int seed, float jitter = 0.07f) {
-    std::vector<Vec3> v((st - 1) * sl);
-    for (int k = 1; k < st; ++k)
-        for (int i = 0; i < sl; ++i) {
-            float ph = PI * k / st, th = 2 * PI * (i + 0.5f * (k & 1)) / sl;
-            float j = 1.0f + jitter * (h3(seed, k, i) * 2 - 1);
-            v[(k - 1) * sl + i] = Vec3(std::sin(ph) * std::cos(th) * rx * j, std::cos(ph) * ry * j, std::sin(ph) * std::sin(th) * rz * j);
+// Elipsoide low-poly em buffer estatico na pilha (evita alocacoes no heap durante o render)
+void drawFacetedBlob(float rx, float ry, float rz, int slices, int stacks, int seed, float jitter = 0.07f) {
+    constexpr int MAX_BLOB_VERTICES = 64;
+    assert((stacks - 1) * slices <= MAX_BLOB_VERTICES);
+    Vec3 ringVertices[MAX_BLOB_VERTICES];
+
+    for (int stackIdx = 1; stackIdx < stacks; ++stackIdx) {
+        for (int sliceIdx = 0; sliceIdx < slices; ++sliceIdx) {
+            const float phi = PI * stackIdx / stacks;
+            const float theta = 2.0f * PI * (sliceIdx + 0.5f * (stackIdx & 1)) / slices;
+            const float scaleJitter = 1.0f + jitter * (deterministicHash3(seed, stackIdx, sliceIdx) * 2.0f - 1.0f);
+            ringVertices[(stackIdx - 1) * slices + sliceIdx] = Vec3(
+                std::sin(phi) * std::cos(theta) * rx * scaleJitter,
+                std::cos(phi) * ry * scaleJitter,
+                std::sin(phi) * std::sin(theta) * rz * scaleJitter
+            );
         }
-    Vec3 top(0, ry, 0), bot(0, -ry, 0);
-    gC = Vec3();
+    }
+
+    const Vec3 topPole(0.0f, ry, 0.0f);
+    const Vec3 bottomPole(0.0f, -ry, 0.0f);
+    meshOutwardRefCenter = Vec3();
+
     glBegin(GL_TRIANGLES);
-    for (int i = 0; i < sl; ++i) {
-        int j = (i + 1) % sl;
-        tri(top, v[i], v[j]);
-        tri(bot, v[(st - 2) * sl + j], v[(st - 2) * sl + i]);
+    for (int i = 0; i < slices; ++i) {
+        const int next = (i + 1) % slices;
+        emitOutwardTriangle(topPole, ringVertices[i], ringVertices[next]);
+        emitOutwardTriangle(bottomPole, ringVertices[(stacks - 2) * slices + next], ringVertices[(stacks - 2) * slices + i]);
     }
-    for (int k = 0; k + 1 < st - 1; ++k)
-        for (int i = 0; i < sl; ++i) {
-            int j = (i + 1) % sl;
-            const Vec3 &a = v[k * sl + i], &b = v[k * sl + j], &c = v[(k + 1) * sl + i], &d = v[(k + 1) * sl + j];
-            if (k & 1) { tri(a, b, d); tri(a, d, c); } else { tri(a, b, c); tri(b, d, c); }
-        }
-    glEnd();
-}
-static void blobAt(const Vec3& p, float r, int sl, int st, int seed) {
-    glPushMatrix(); translate(p); blob(r, r, r, sl, st, seed); glPopMatrix();
-}
-
-// Membro como prisma de poucos lados ligando dois pontos (com tampas)
-static void prism(const Vec3& A, const Vec3& B, float rA, float rB, int sides, const Vec3& refUp) {
-    Vec3 d = B - A;
-    float L = length(d);
-    if (L < 1e-4f) return;
-    Vec3 z = d / L;
-    Vec3 x = cross(refUp, z);
-    if (length(x) < 1e-3f) x = cross(Vec3(1, 0, 0), z);
-    x = normalize(x);
-    Vec3 y = cross(z, x);
-    Vec3 pa[8], pb[8];
-    for (int i = 0; i < sides; ++i) {
-        float a = 2 * PI * i / sides + 0.4f;
-        Vec3 dir = x * std::cos(a) + y * std::sin(a);
-        pa[i] = A + dir * rA;
-        pb[i] = B + dir * rB;
-    }
-    gC = (A + B) * 0.5f;
-    glBegin(GL_TRIANGLES);
-    for (int i = 0; i < sides; ++i) {
-        int j = (i + 1) % sides;
-        quad4(pa[i], pa[j], pb[j], pb[i], (i & 1) != 0);
-        tri(A, pa[j], pa[i]);
-        tri(B, pb[i], pb[j]);
-    }
-    glEnd();
-}
-
-// ---------------------------------------------------------------------------
-// LUVAS e MANOPLAS
-// ---------------------------------------------------------------------------
-static void glove(const Vec3& pos, const Vec3& dir, const Vec3& upHint, float side, const float* col,
-                  float er, float eg, float eb) {
-    Vec3 F = normalize(dir);
-    Vec3 R = normalize(cross(F, upHint));
-    if (length(R) < 0.5f) R = Vec3(1, 0, 0);
-    Vec3 U = cross(R, F);
-    glPushMatrix();
-    multFrame(pos, R, U, F);
-    mat(col[0], col[1], col[2], 0.25f, 20, er, eg, eb);
-    blob(0.098f, 0.09f, 0.118f, 7, 5, side < 0 ? 11 : 12);                       // corpo da luva
-    glPushMatrix(); glTranslatef(side * 0.074f, 0.022f, -0.012f);                  // polegar
-    blob(0.036f, 0.042f, 0.062f, 5, 3, side < 0 ? 13 : 14); glPopMatrix();
-    mat(0.92f, 0.9f, 0.86f, 0.05f, 6);                                             // punho branco
-    prism(Vec3(0, 0, -0.1f), Vec3(0, 0, -0.21f), 0.07f, 0.064f, 6, Vec3(0, 1, 0));
-    mat(col[0] * 0.55f, col[1] * 0.55f, col[2] * 0.55f, 0.05f, 6);                 // costura
-    prism(Vec3(0, 0, -0.095f), Vec3(0, 0, -0.105f), 0.074f, 0.074f, 6, Vec3(0, 1, 0));
-    glPopMatrix();
-}
-
-static void mittPad(const Vec3& pos, const Vec3& facing, bool lit) {
-    Vec3 F = normalize(facing);
-    Vec3 R = normalize(cross(F, Vec3(0, 1, 0)));
-    Vec3 U = cross(R, F);
-    glPushMatrix();
-    multFrame(pos, R, U, F);
-    float pulse = 0.5f + 0.5f * std::sin(gTime * 14);
-    if (lit) mat(1.0f, 0.85f, 0.1f, 0.4f, 30, 0.6f + 0.3f * pulse, 0.45f + 0.2f * pulse, 0.0f);
-    else mat(0.75f, 0.1f, 0.1f, 0.3f, 20);
-    blob(0.13f, 0.13f, 0.045f, 8, 4, 21, 0.04f);
-    mat(0.95f, 0.95f, 0.95f, 0.1f, 10, lit ? 0.4f : 0, lit ? 0.4f : 0, lit ? 0.4f : 0);
-    prism(Vec3(0, 0, 0.03f), Vec3(0, 0, 0.05f), 0.07f, 0.06f, 8, Vec3(0, 1, 0));
-    glPopMatrix();
-}
-
-// ---------------------------------------------------------------------------
-// CABECA low-poly (referencial local: x direita, y cima, z frente/rosto)
-// ---------------------------------------------------------------------------
-static const Ring& headRing(int i) {
-    static const Ring R[5] = {
-        ring(Vec3(0, 0.125f, 0.085f),  Vec3(0.070f, 0.125f, 0.070f),  Vec3(0.100f, 0.120f, -0.005f), Vec3(0.072f, 0.120f, -0.085f), Vec3(0, 0.120f, -0.105f)),  // topo
-        ring(Vec3(0, 0.050f, 0.135f),  Vec3(0.078f, 0.055f, 0.118f),  Vec3(0.125f, 0.035f, 0.000f),  Vec3(0.092f, 0.035f, -0.110f), Vec3(0, 0.035f, -0.135f)),  // sobrancelha
-        ring(Vec3(0, -0.025f, 0.140f), Vec3(0.085f, -0.030f, 0.112f), Vec3(0.118f, -0.030f, -0.005f), Vec3(0.082f, -0.035f, -0.098f), Vec3(0, -0.040f, -0.118f)), // macas do rosto
-        ring(Vec3(0, -0.095f, 0.130f), Vec3(0.068f, -0.100f, 0.095f), Vec3(0.095f, -0.085f, -0.010f), Vec3(0.055f, -0.075f, -0.072f), Vec3(0, -0.070f, -0.085f)), // mandibula
-        ring(Vec3(0, -0.152f, 0.105f), Vec3(0.042f, -0.148f, 0.080f), Vec3(0.058f, -0.130f, 0.020f),  Vec3(0.035f, -0.110f, -0.035f), Vec3(0, -0.105f, -0.045f)), // queixo
-    };
-    return R[i];
-}
-
-// Remendo plano sobre o rosto (olhos, boca, hematomas), afastado da pele
-static void decal(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d, float lift) {
-    Vec3 n = normalize(cross(b - a, d - a));
-    if (n.z < 0) n = -n;
-    Vec3 o = n * lift;
-    gC = (a + b + c + d) * 0.25f - n;
-    glBegin(GL_TRIANGLES); quad4(a + o, b + o, c + o, d + o, false); glEnd();
-}
-
-static void drawHead(const Appearance& L, const float* sk, float dmg, float flash) {
-    Ring R[5];
-    for (int i = 0; i < 5; ++i) R[i] = headRing(i);
-    const Vec3 top(0, 0.158f, -0.01f), bottom(0, -0.14f, 0.02f), C(0, 0, 0);
-
-    mat(sk[0], sk[1], sk[2], 0.08f, 8);
-    loft(R, 5, &top, &bottom, C);
-    // nariz em cunha
-    {
-        Vec3 t(0, 0.03f, 0.142f), tip(0, -0.035f, 0.178f), l(-0.024f, -0.045f, 0.147f), r(0.024f, -0.045f, 0.147f), b(0, -0.05f, 0.15f);
-        mat(sk[0] * 0.95f, sk[1] * 0.92f, sk[2] * 0.92f, 0.08f, 8);
-        gC = Vec3(0, -0.02f, 0.12f);
-        glBegin(GL_TRIANGLES); tri(t, r, tip); tri(t, tip, l); tri(tip, r, b); tri(tip, b, l); glEnd();
-    }
-    // orelhas
-    mat(sk[0] * 0.9f, sk[1] * 0.85f, sk[2] * 0.85f, 0.05f, 6);
-    for (int s = -1; s <= 1; s += 2) {
-        Vec3 a(s * 0.116f, 0.025f, 0.0f), b(s * 0.116f, -0.045f, -0.004f), c(s * 0.138f, -0.01f, -0.022f), d(s * 0.12f, 0.02f, -0.034f);
-        gC = Vec3(0, -0.01f, -0.01f);
-        glBegin(GL_TRIANGLES); tri(a, b, c); tri(a, c, d); tri(b, d, c); glEnd();
-    }
-
-    // olhos (o esquerdo incha com muito dano) e sobrancelhas
-    for (int s = -1; s <= 1; s += 2) {
-        bool swollen = (s == -1 && dmg > 0.6f);
-        float x0 = s * 0.026f, x1 = s * 0.066f;
-        if (swollen) {
-            mat(0.5f, 0.2f, 0.38f, 0.1f, 10);
-            glPushMatrix(); glTranslatef(s * 0.046f, 0.02f, 0.124f); blob(0.03f, 0.024f, 0.022f, 6, 4, 31); glPopMatrix();
-        } else {
-            mat(0.95f, 0.94f, 0.9f, 0.05f, 8);
-            decal(Vec3(x0, 0.031f, 0.134f), Vec3(x1, 0.031f, 0.124f), Vec3(x1, 0.008f, 0.123f), Vec3(x0, 0.008f, 0.134f), 0.004f);
-            mat(0.06f, 0.05f, 0.05f, 0.05f, 8);
-            float p0 = s * 0.034f, p1 = s * 0.05f;
-            decal(Vec3(p0, 0.028f, 0.133f), Vec3(p1, 0.028f, 0.129f), Vec3(p1, 0.01f, 0.128f), Vec3(p0, 0.01f, 0.132f), 0.007f);
-        }
-        mat(L.hair[0] * 0.55f, L.hair[1] * 0.55f, L.hair[2] * 0.55f, 0.02f, 4);
-        decal(Vec3(s * 0.022f, 0.05f, 0.138f), Vec3(s * 0.072f, 0.046f, 0.124f), Vec3(s * 0.072f, 0.036f, 0.124f), Vec3(s * 0.022f, 0.038f, 0.138f), 0.006f);
-    }
-
-    // ---- Marcas de machucado (aparecem conforme a vida cai) ----
-    if (dmg > 0.3f) {   // hematoma na bochecha direita
-        float k = clampf((dmg - 0.3f) / 0.3f, 0, 1);
-        mat(lerpf(sk[0], 0.55f, k), lerpf(sk[1], 0.22f, k), lerpf(sk[2], 0.32f, k), 0.05f, 6);
-        decal(Vec3(0.045f, -0.008f, 0.132f), Vec3(0.088f, -0.018f, 0.114f), Vec3(0.085f, -0.058f, 0.11f), Vec3(0.048f, -0.052f, 0.128f), 0.004f);
-    }
-    if (dmg > 0.45f) {  // corte acima da sobrancelha esquerda
-        mat(0.75f, 0.05f, 0.05f, 0.2f, 20);
-        decal(Vec3(-0.062f, 0.066f, 0.128f), Vec3(-0.028f, 0.074f, 0.137f), Vec3(-0.03f, 0.064f, 0.138f), Vec3(-0.058f, 0.058f, 0.13f), 0.007f);
-    }
-    if (dmg > 0.75f) {  // nariz sangrando e mandibula roxa
-        mat(0.7f, 0.04f, 0.04f, 0.3f, 20);
-        decal(Vec3(0.004f, -0.052f, 0.152f), Vec3(0.016f, -0.052f, 0.15f), Vec3(0.018f, -0.086f, 0.138f), Vec3(0.008f, -0.086f, 0.14f), 0.006f);
-        mat(0.45f, 0.2f, 0.35f, 0.05f, 6);
-        decal(Vec3(-0.03f, -0.11f, 0.12f), Vec3(-0.07f, -0.1f, 0.09f), Vec3(-0.05f, -0.14f, 0.075f), Vec3(-0.02f, -0.145f, 0.1f), 0.005f);
-    }
-    (void)flash;
-
-    // barba (so a frente da parte de baixo do rosto) e bigode
-    if (L.beard) {
-        mat(L.hair[0], L.hair[1], L.hair[2], 0.02f, 4);
-        Ring B[3] = { scaled(R[2], 1.05f, 1.0f, 1.05f), scaled(R[3], 1.08f, 1.0f, 1.08f), scaled(R[4], 1.1f, 1.05f, 1.1f) };
-        B[0].v[0] = R[2].v[0] * 1.0f + Vec3(0, -0.035f, 0.005f);   // deixa o nariz aparecer
-        static const int idx[5] = { 6, 7, 0, 1, 2 };
-        Vec3 bb(0, -0.165f, 0.06f);
-        loftPart(B, 3, idx, 5, &bb, Vec3(0, -0.06f, 0));
-    }
-    // protetor bucal
-    mat(0.5f, 0.08f, 0.1f, 0.1f, 10);
-    float mz = L.beard ? 0.012f : 0.0f;
-    decal(Vec3(-0.032f, -0.088f, 0.134f + mz), Vec3(0.032f, -0.088f, 0.134f + mz), Vec3(0.028f, -0.104f, 0.128f + mz), Vec3(-0.028f, -0.104f, 0.128f + mz), 0.005f);
-
-    // cabelo
-    mat(L.hair[0], L.hair[1], L.hair[2], 0.05f, 8);
-    auto cap = [&](float s, float hairline) {
-        Ring H[2] = { scaled(R[0], s, 1.04f, s), scaled(R[1], s, 1.0f, s) };
-        for (int i : { 7, 0, 1 }) H[1].v[i] = lerp(H[0].v[i], H[1].v[i], hairline);
-        Vec3 t = top * 1.05f;
-        loft(H, 2, &t, nullptr, Vec3(0, 0.06f, -0.01f));
-    };
-    switch (L.hairStyle) {
-    case 1: cap(1.06f, 0.35f); break;
-    case 2: {   // espetado
-        cap(1.05f, 0.3f);
-        static const float sp[7][4] = {   // x, z, altura, inclinacao para tras
-            { 0.0f, 0.09f, 0.075f, 0.02f }, { 0.0f, 0.03f, 0.09f, 0.04f }, { 0.0f, -0.04f, 0.08f, 0.06f }, { 0.0f, -0.1f, 0.06f, 0.07f },
-            { 0.055f, 0.05f, 0.055f, 0.03f }, { -0.055f, 0.05f, 0.055f, 0.03f }, { 0.06f, -0.04f, 0.05f, 0.05f } };
-        for (int i = 0; i < 7; ++i) {
-            float x = sp[i][0], z = sp[i][1];
-            float y = 0.15f - (x * x) * 6 - std::max(0.0f, -z - 0.05f) * 0.4f;
-            Vec3 a(x - 0.03f, y - 0.02f, z + 0.025f), b(x + 0.03f, y - 0.02f, z + 0.025f), c(x, y - 0.02f, z - 0.035f);
-            Vec3 tip(x * 1.3f, y + sp[i][2], z - sp[i][3]);
-            gC = Vec3(x, y - 0.03f, z);
-            glBegin(GL_TRIANGLES); tri(a, b, tip); tri(b, c, tip); tri(c, a, tip); glEnd();
-            if (i == 6) {  // espelho da ultima ponta lateral
-                Vec3 a2(-a.x, a.y, a.z), b2(-b.x, b.y, b.z), c2(-c.x, c.y, c.z), t2(-tip.x, tip.y, tip.z);
-                gC = Vec3(-x, y - 0.03f, z);
-                glBegin(GL_TRIANGLES); tri(a2, b2, t2); tri(b2, c2, t2); tri(c2, a2, t2); glEnd();
+    for (int stackIdx = 0; stackIdx + 1 < stacks - 1; ++stackIdx) {
+        for (int i = 0; i < slices; ++i) {
+            const int next = (i + 1) % slices;
+            const Vec3& a = ringVertices[stackIdx * slices + i];
+            const Vec3& b = ringVertices[stackIdx * slices + next];
+            const Vec3& c = ringVertices[(stackIdx + 1) * slices + i];
+            const Vec3& d = ringVertices[(stackIdx + 1) * slices + next];
+            if (stackIdx & 1) {
+                emitOutwardTriangle(a, b, d);
+                emitOutwardTriangle(a, d, c);
+            } else {
+                emitOutwardTriangle(a, b, c);
+                emitOutwardTriangle(b, d, c);
             }
         }
-        break; }
-    case 3:     // rabo de cavalo
-        cap(1.06f, 0.3f);
-        prism(Vec3(0, 0.07f, -0.12f), Vec3(0, -0.02f, -0.19f), 0.035f, 0.032f, 5, Vec3(0, 1, 0));
-        prism(Vec3(0, -0.02f, -0.19f), Vec3(0, -0.16f, -0.18f), 0.032f, 0.012f, 5, Vec3(0, 1, 0));
-        break;
-    case 4:     // bone
-        cap(1.09f, 0.0f);
-        glPushMatrix(); glTranslatef(0, 0.06f, 0.155f); glRotatef(-8, 1, 0, 0); box(0.17f, 0.014f, 0.1f); glPopMatrix();
-        break;
-    default: break;
     }
+    glEnd();
+}
+
+void drawFacetedBlobAt(const Vec3& pos, float radius, int slices, int stacks, int seed) {
+    glPushMatrix();
+    glTranslateVec(pos);
+    drawFacetedBlob(radius, radius, radius, slices, stacks, seed);
+    glPopMatrix();
+}
+
+void drawLimbPrism(const Vec3& startPos, const Vec3& endPos, float startRadius, float endRadius, int sides, const Vec3& refUp) {
+    const Vec3 delta = endPos - startPos;
+    const float len = length(delta);
+    if (len < 1e-4f) return;
+
+    const Vec3 axisZ = delta / len;
+    Vec3 axisX = cross(refUp, axisZ);
+    if (length(axisX) < 1e-3f) axisX = cross(Vec3(1.0f, 0.0f, 0.0f), axisZ);
+    axisX = normalize(axisX);
+    const Vec3 axisY = cross(axisZ, axisX);
+
+    Vec3 ringStart[8];
+    Vec3 ringEnd[8];
+    for (int i = 0; i < sides; ++i) {
+        const float angle = 2.0f * PI * i / sides + 0.4f;
+        const Vec3 radialDir = axisX * std::cos(angle) + axisY * std::sin(angle);
+        ringStart[i] = startPos + radialDir * startRadius;
+        ringEnd[i] = endPos + radialDir * endRadius;
+    }
+
+    meshOutwardRefCenter = (startPos + endPos) * 0.5f;
+    glBegin(GL_TRIANGLES);
+    for (int i = 0; i < sides; ++i) {
+        const int next = (i + 1) % sides;
+        emitFacetedQuad(ringStart[i], ringStart[next], ringEnd[next], ringEnd[i], (i & 1) != 0);
+        emitOutwardTriangle(startPos, ringStart[next], ringStart[i]);
+        emitOutwardTriangle(endPos, ringEnd[i], ringEnd[next]);
+    }
+    glEnd();
+}
+
+void drawSurfaceDecal(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d, float surfaceLift) {
+    Vec3 normal = normalize(cross(b - a, d - a));
+    if (normal.z < 0.0f) normal = -normal;
+    const Vec3 offset = normal * surfaceLift;
+    meshOutwardRefCenter = (a + b + c + d) * 0.25f - normal;
+    glBegin(GL_TRIANGLES);
+    emitFacetedQuad(a + offset, b + offset, c + offset, d + offset, false);
+    glEnd();
 }
 
 // ---------------------------------------------------------------------------
-// LUTADOR (modelo hierarquico montado a partir das articulacoes)
+// Luvas, manoplas e cabeca do lutador
 // ---------------------------------------------------------------------------
-enum DrawMode { DRAW_FULL, DRAW_ARMS };
+void drawBoxingGlove(const Vec3& pos, const Vec3& aimDir, const Vec3& upHint, float sideSign,
+                     const float* baseColor, const RgbColor& emission) {
+    const Vec3 forward = normalize(aimDir);
+    Vec3 right = normalize(cross(forward, upHint));
+    if (length(right) < 0.5f) right = Vec3(1.0f, 0.0f, 0.0f);
+    const Vec3 up = cross(right, forward);
 
-static void telegraphColor(PunchType t, float& r, float& g, float& b) {
-    switch (t) {
-        case RETO:   r = 1.00f; g = 1.00f; b = 1.00f; break; // Branco: Direto
-        case GANCHO: r = 1.00f; g = 0.82f; b = 0.05f; break; // Amarelo: Gancho
-        case UPPER:  r = 1.00f; g = 0.12f; b = 0.08f; break; // Vermelho: Uppercut
-        case CORPO:  r = 0.10f; g = 0.80f; b = 1.00f; break; // Azul: Golpe no corpo
-        default:     r = g = b = 1; break;
+    glPushMatrix();
+    multLocalFrame(pos, right, up, forward);
+
+    applyMaterial(baseColor[0], baseColor[1], baseColor[2], 0.25f, 20.0f, emission.r, emission.g, emission.b);
+    drawFacetedBlob(0.098f, 0.09f, 0.118f, 7, 5, sideSign < 0.0f ? 11 : 12);
+
+    glPushMatrix();
+    glTranslatef(sideSign * 0.074f, 0.022f, -0.012f);
+    drawFacetedBlob(0.036f, 0.042f, 0.062f, 5, 3, sideSign < 0.0f ? 13 : 14);
+    glPopMatrix();
+
+    applyMaterial(0.92f, 0.90f, 0.86f, 0.05f, 6.0f);
+    drawLimbPrism(Vec3(0.0f, 0.0f, -0.10f), Vec3(0.0f, 0.0f, -0.21f), 0.07f, 0.064f, 6, Vec3(0.0f, 1.0f, 0.0f));
+
+    applyMaterial(baseColor[0] * 0.55f, baseColor[1] * 0.55f, baseColor[2] * 0.55f, 0.05f, 6.0f);
+    drawLimbPrism(Vec3(0.0f, 0.0f, -0.095f), Vec3(0.0f, 0.0f, -0.105f), 0.074f, 0.074f, 6, Vec3(0.0f, 1.0f, 0.0f));
+    glPopMatrix();
+}
+
+void drawCoachMittPad(const Vec3& pos, const Vec3& facingDir, bool isLit) {
+    const Vec3 forward = normalize(facingDir);
+    const Vec3 right = normalize(cross(forward, Vec3(0.0f, 1.0f, 0.0f)));
+    const Vec3 up = cross(right, forward);
+
+    glPushMatrix();
+    multLocalFrame(pos, right, up, forward);
+
+    const float pulse = 0.5f + 0.5f * std::sin(sceneTime * 14.0f);
+    if (isLit) {
+        applyMaterial(1.0f, 0.85f, 0.1f, 0.4f, 30.0f, 0.6f + 0.3f * pulse, 0.45f + 0.2f * pulse, 0.0f);
+    } else {
+        applyMaterial(0.75f, 0.1f, 0.1f, 0.3f, 20.0f);
     }
+    drawFacetedBlob(0.13f, 0.13f, 0.045f, 8, 4, 21, 0.04f);
+
+    const float targetGlow = isLit ? 0.4f : 0.0f;
+    applyMaterial(0.95f, 0.95f, 0.95f, 0.1f, 10.0f, targetGlow, targetGlow, targetGlow);
+    drawLimbPrism(Vec3(0.0f, 0.0f, 0.03f), Vec3(0.0f, 0.0f, 0.05f), 0.07f, 0.06f, 8, Vec3(0.0f, 1.0f, 0.0f));
+    glPopMatrix();
 }
 
-// Anel octogonal simetrico (tronco e calcao)
-static Ring oval(float y, float rx, float rzF, float rzB, float frontBulge = 0) {
-    return ring(Vec3(0, y, rzF + frontBulge), Vec3(rx * 0.68f, y, rzF * 0.8f), Vec3(rx, y, 0),
-                Vec3(rx * 0.72f, y, -rzB * 0.78f), Vec3(0, y, -rzB));
+const OctRing& baseHeadRing(int index) {
+    static const OctRing HEAD_RINGS[5] = {
+        makeSymmetricRing(Vec3(0, 0.125f, 0.085f),  Vec3(0.070f, 0.125f, 0.070f),  Vec3(0.100f, 0.120f, -0.005f), Vec3(0.072f, 0.120f, -0.085f), Vec3(0, 0.120f, -0.105f)),
+        makeSymmetricRing(Vec3(0, 0.050f, 0.135f),  Vec3(0.078f, 0.055f, 0.118f),  Vec3(0.125f, 0.035f,  0.000f), Vec3(0.092f, 0.035f, -0.110f), Vec3(0, 0.035f, -0.135f)),
+        makeSymmetricRing(Vec3(0, -0.025f, 0.140f), Vec3(0.085f, -0.030f, 0.112f), Vec3(0.118f, -0.030f, -0.005f), Vec3(0.082f, -0.035f, -0.098f), Vec3(0, -0.040f, -0.118f)),
+        makeSymmetricRing(Vec3(0, -0.095f, 0.130f), Vec3(0.068f, -0.100f, 0.095f), Vec3(0.095f, -0.085f, -0.010f), Vec3(0.055f, -0.075f, -0.072f), Vec3(0, -0.070f, -0.085f)),
+        makeSymmetricRing(Vec3(0, -0.152f, 0.105f), Vec3(0.042f, -0.148f, 0.080f), Vec3(0.058f, -0.130f,  0.020f), Vec3(0.035f, -0.110f, -0.035f), Vec3(0, -0.105f, -0.045f)),
+    };
+    return HEAD_RINGS[index];
 }
 
-static void drawFighter(const Fighter& f, const Appearance& L, DrawMode mode, int litMitt = -1) {
-    Vec3 R = f.right(), F = f.fwd(), U(0, 1, 0);
-    float bulk = f.bulk;
-    float dmg = 1.0f - clampf(f.hp / f.maxHp, 0, 1);
-    // Pele fica avermelhada com o dano; pisca vermelho ao ser atingido
-    float flash = f.hitFlash * 3.0f;
-    float sk[3] = { lerpf(L.skin[0], 0.75f, dmg * 0.3f) + flash * 0.3f,
-                    lerpf(L.skin[1], 0.35f, dmg * 0.35f),
-                    lerpf(L.skin[2], 0.4f, dmg * 0.25f) };
-    for (float& c : sk) c = clampf(c, 0, 1);
-    // As malhas tem normais orientadas para fora: dispensa o back-face culling
-    GLboolean cull = glIsEnabled(GL_CULL_FACE);
-    glDisable(GL_CULL_FACE);
+void drawEyesAndBrows(const Appearance& look, float damageRatio) {
+    for (int side = -1; side <= 1; side += 2) {
+        const bool isSwollenEye = (side == -1 && damageRatio > 0.6f);
+        const float innerX = side * 0.026f;
+        const float outerX = side * 0.066f;
 
-    Vec3 head = f.headPos();
-    Vec3 hips = f.local(f.lean * 0.05f, 0.95f - f.duck * 0.15f - f.punchDip() * 0.55f, 0);
-    if (f.downAnim > 0.001f) hips = lerp(hips, f.local(0, 0.2f, -0.35f), easeInOut(f.downAnim));
-    Vec3 spineUp = normalize(head - hips);
-    Vec3 baseF = normalize(cross(spineUp, R));
-    Vec3 baseR = normalize(cross(baseF, spineUp));
-    // Rotacao biomecanica do tronco nos golpes (quadril e peitoral acompanham o soco)
-    float tw = f.torsoTwist() * 0.85f;
-    float ct = std::cos(tw), st = std::sin(tw);
-    Vec3 bodyR = normalize(baseR * ct + baseF * st);
-    Vec3 bodyF = normalize(baseF * ct - baseR * st);
-
-    if (mode == DRAW_FULL) {
-        // ---- Pernas ----
-        Vec3 footL = f.local(-0.17f * bulk, 0.0f, 0.12f), footR = f.local(0.17f * bulk, 0.0f, -0.1f);
-        for (int s = 0; s < 2; ++s) {
-            float sd = s == 0 ? -1.0f : 1.0f;
-            Vec3 hip = hips + bodyR * (sd * 0.1f * bulk);
-            Vec3 foot = s == 0 ? footL : footR;
-            Vec3 ankle = foot + Vec3(0, 0.08f, 0);
-            Vec3 knee = solveElbow(hip, ankle, 0.47f, 0.47f, hip + F * 1.0f + Vec3(0, -0.3f, 0));
-            mat(sk[0], sk[1], sk[2], 0.08f, 8);
-            prism(hip, knee, 0.08f * bulk, 0.058f * bulk, 5, F);
-            blobAt(knee, 0.058f * bulk, 5, 3, 40 + s);
-            prism(knee, ankle, 0.06f * bulk, 0.04f, 5, F);
-            // tenis
-            mat(0.12f, 0.12f, 0.15f, 0.1f, 10);
-            glPushMatrix(); translate(foot + Vec3(0, 0.045f, 0) + F * 0.04f);
-            multFrame(Vec3(), R, U, F); box(0.11f, 0.09f, 0.26f);
+        if (isSwollenEye) {
+            applyMaterial(0.5f, 0.2f, 0.38f, 0.1f, 10.0f);
+            glPushMatrix();
+            glTranslatef(side * 0.046f, 0.02f, 0.124f);
+            drawFacetedBlob(0.03f, 0.024f, 0.022f, 6, 4, 31);
             glPopMatrix();
-            mat(0.9f, 0.9f, 0.9f, 0.05f, 6);   // meia
-            prism(ankle - Vec3(0, 0.02f, 0), ankle + Vec3(0, 0.04f, 0), 0.046f, 0.044f, 5, F);
-            // perna do calcao
-            mat(L.shorts[0], L.shorts[1], L.shorts[2], 0.1f, 10);
-            prism(hip + spineUp * 0.04f, lerp(hip, knee, 0.42f), 0.105f * bulk, 0.096f * bulk, 6, F);
-        }
-        // ---- Calcao e tronco (referencial do corpo) ----
-        glPushMatrix();
-        multFrame(hips + spineUp * 0.03f, bodyR, spineUp, bodyF);
-        const float b = bulk;
-        {
-            Ring S[4] = { oval(0.13f, 0.185f * b, 0.135f * b, 0.13f * b), oval(0.08f, 0.192f * b, 0.14f * b, 0.135f * b),
-                          oval(-0.06f, 0.215f * b, 0.155f * b, 0.16f * b), oval(-0.17f, 0.2f * b, 0.14f * b, 0.15f * b) };
-            Vec3 bot(0, -0.19f, 0);
-            mat(0.94f, 0.93f, 0.9f, 0.05f, 6);   // elastico
-            loft(S, 2, nullptr, nullptr, Vec3(0, 0.1f, 0));
-            mat(L.shorts[0], L.shorts[1], L.shorts[2], 0.1f, 10);
-            loft(S + 1, 3, nullptr, &bot, Vec3(0, -0.05f, 0));
-            // faixa lateral do calcao
-            mat(std::min(1.0f, L.shorts[0] * 0.5f + 0.45f), std::min(1.0f, L.shorts[1] * 0.5f + 0.45f), std::min(1.0f, L.shorts[2] * 0.5f + 0.45f), 0.05f, 6);
-            for (int s = -1; s <= 1; s += 2)
-                decal(Vec3(s * 0.2f * b, 0.07f, 0.03f), Vec3(s * 0.2f * b, 0.07f, -0.03f), Vec3(s * 0.212f * b, -0.12f, -0.03f), Vec3(s * 0.212f * b, -0.12f, 0.03f), 0.006f);
-        }
-        {
-            Ring T[5] = {
-                ring(Vec3(0, 0.06f, 0.11f * b),  Vec3(0.12f * b, 0.06f, 0.09f * b),  Vec3(0.165f * b, 0.06f, 0),     Vec3(0.12f * b, 0.06f, -0.09f * b),  Vec3(0, 0.06f, -0.1f * b)),   // cintura
-                ring(Vec3(0, 0.20f, 0.128f * b), Vec3(0.12f * b, 0.2f, 0.1f * b),    Vec3(0.175f * b, 0.21f, 0),     Vec3(0.13f * b, 0.2f, -0.1f * b),    Vec3(0, 0.2f, -0.11f * b)),   // abdomen
-                ring(Vec3(0, 0.31f, 0.13f * b),  Vec3(0.1f * b, 0.32f, 0.152f * b),  Vec3(0.2f * b, 0.34f, 0.01f),   Vec3(0.15f * b, 0.34f, -0.11f * b),  Vec3(0, 0.34f, -0.12f * b)),  // base do peitoral
-                ring(Vec3(0, 0.44f, 0.12f * b),  Vec3(0.13f * b, 0.45f, 0.12f * b),  Vec3(0.235f * b, 0.45f, 0),     Vec3(0.16f * b, 0.46f, -0.1f * b),   Vec3(0, 0.46f, -0.11f * b)),  // peito
-                ring(Vec3(0, 0.52f, 0.05f),      Vec3(0.06f * b, 0.53f, 0.05f),      Vec3(0.1f * b, 0.54f, 0),       Vec3(0.07f * b, 0.53f, -0.06f),      Vec3(0, 0.52f, -0.07f)),      // trapezio
-            };
-            Vec3 topV(0, 0.55f, 0), botV(0, 0.0f, 0);
-            mat(sk[0], sk[1], sk[2], 0.08f, 8);
-            loft(T, 5, &topV, &botV, Vec3(0, 0.28f, 0));
-            // gomos do abdomen (sombra plana)
-            mat(sk[0] * 0.82f, sk[1] * 0.78f, sk[2] * 0.78f, 0.02f, 4);
-            decal(Vec3(-0.006f, 0.29f, 0.131f * b), Vec3(0.006f, 0.29f, 0.131f * b), Vec3(0.006f, 0.1f, 0.12f * b), Vec3(-0.006f, 0.1f, 0.12f * b), 0.004f);
-            if (dmg > 0.5f) {   // vergao vermelho nas costelas
-                mat(0.7f, 0.25f, 0.28f, 0.05f, 6);
-                decal(Vec3(-0.17f * b, 0.25f, 0.06f), Vec3(-0.1f * b, 0.27f, 0.11f * b), Vec3(-0.1f * b, 0.2f, 0.11f * b), Vec3(-0.16f * b, 0.19f, 0.06f), 0.006f);
-            }
-        }
-        glPopMatrix();
-        // ---- Pescoco e cabeca ----
-        mat(sk[0], sk[1], sk[2], 0.08f, 8);
-        prism(hips + spineUp * 0.52f, head - spineUp * 0.08f, 0.07f * bulk, 0.06f, 6, bodyF);
+        } else {
+            applyMaterial(0.95f, 0.94f, 0.9f, 0.05f, 8.0f);
+            drawSurfaceDecal(Vec3(innerX, 0.031f, 0.134f), Vec3(outerX, 0.031f, 0.124f),
+                             Vec3(outerX, 0.008f, 0.123f), Vec3(innerX, 0.008f, 0.134f), 0.004f);
 
-        Vec3 hUp = normalize(spineUp - f.snap * 2.5f);
-        Vec3 hF = normalize(cross(hUp, baseR));
-        Vec3 hR = normalize(cross(hF, hUp));
-        glPushMatrix();
-        multFrame(head, hR, hUp, hF);
-        drawHead(L, sk, dmg, flash);
-        glPopMatrix();
+            applyMaterial(0.06f, 0.05f, 0.05f, 0.05f, 8.0f);
+            const float pupilInner = side * 0.034f;
+            const float pupilOuter = side * 0.050f;
+            drawSurfaceDecal(Vec3(pupilInner, 0.028f, 0.133f), Vec3(pupilOuter, 0.028f, 0.129f),
+                             Vec3(pupilOuter, 0.010f, 0.128f), Vec3(pupilInner, 0.010f, 0.132f), 0.007f);
+        }
+
+        applyMaterial(look.hair[0] * 0.55f, look.hair[1] * 0.55f, look.hair[2] * 0.55f, 0.02f, 4.0f);
+        drawSurfaceDecal(Vec3(side * 0.022f, 0.050f, 0.138f), Vec3(side * 0.072f, 0.046f, 0.124f),
+                         Vec3(side * 0.072f, 0.036f, 0.124f), Vec3(side * 0.022f, 0.038f, 0.138f), 0.006f);
+    }
+}
+
+void drawFacialInjuries(const float* skinColor, float damageRatio) {
+    if (damageRatio > 0.3f) {
+        const float severity = clampf((damageRatio - 0.3f) / 0.3f, 0.0f, 1.0f);
+        applyMaterial(lerpf(skinColor[0], 0.55f, severity), lerpf(skinColor[1], 0.22f, severity),
+                      lerpf(skinColor[2], 0.32f, severity), 0.05f, 6.0f);
+        drawSurfaceDecal(Vec3(0.045f, -0.008f, 0.132f), Vec3(0.088f, -0.018f, 0.114f),
+                         Vec3(0.085f, -0.058f, 0.110f), Vec3(0.048f, -0.052f, 0.128f), 0.004f);
+    }
+    if (damageRatio > 0.45f) {
+        applyMaterial(0.75f, 0.05f, 0.05f, 0.2f, 20.0f);
+        drawSurfaceDecal(Vec3(-0.062f, 0.066f, 0.128f), Vec3(-0.028f, 0.074f, 0.137f),
+                         Vec3(-0.030f, 0.064f, 0.138f), Vec3(-0.058f, 0.058f, 0.130f), 0.007f);
+    }
+    if (damageRatio > 0.75f) {
+        applyMaterial(0.70f, 0.04f, 0.04f, 0.3f, 20.0f);
+        drawSurfaceDecal(Vec3(0.004f, -0.052f, 0.152f), Vec3(0.016f, -0.052f, 0.150f),
+                         Vec3(0.018f, -0.086f, 0.138f), Vec3(0.008f, -0.086f, 0.140f), 0.006f);
+        applyMaterial(0.45f, 0.20f, 0.35f, 0.05f, 6.0f);
+        drawSurfaceDecal(Vec3(-0.03f, -0.11f, 0.120f), Vec3(-0.07f, -0.10f, 0.090f),
+                         Vec3(-0.05f, -0.14f, 0.075f), Vec3(-0.02f, -0.145f, 0.10f), 0.005f);
+    }
+}
+
+void drawHairStyle(const Appearance& look, const OctRing headRings[5], const Vec3& crownTop) {
+    applyMaterial(look.hair[0], look.hair[1], look.hair[2], 0.05f, 8.0f);
+    auto drawHairCap = [&](float scale, float hairlineBlend) {
+        OctRing capRings[2] = { scaleRing(headRings[0], scale, 1.04f, scale), scaleRing(headRings[1], scale, 1.0f, scale) };
+        for (int idx : { 7, 0, 1 }) {
+            capRings[1].v[idx] = lerp(capRings[0].v[idx], capRings[1].v[idx], hairlineBlend);
+        }
+        const Vec3 topCap = crownTop * 1.05f;
+        loftRings(capRings, 2, &topCap, nullptr, Vec3(0.0f, 0.06f, -0.01f));
+    };
+
+    switch (look.hairStyle) {
+        case 1:
+            drawHairCap(1.06f, 0.35f);
+            break;
+        case 2: {
+            drawHairCap(1.05f, 0.30f);
+            static constexpr float SPIKES[7][4] = {
+                { 0.0f, 0.09f, 0.075f, 0.02f }, { 0.0f, 0.03f, 0.09f, 0.04f },
+                { 0.0f, -0.04f, 0.08f, 0.06f }, { 0.0f, -0.10f, 0.06f, 0.07f },
+                { 0.055f, 0.05f, 0.055f, 0.03f }, { -0.055f, 0.05f, 0.055f, 0.03f },
+                { 0.06f, -0.04f, 0.05f, 0.05f }
+            };
+            for (int i = 0; i < 7; ++i) {
+                const float x = SPIKES[i][0];
+                const float z = SPIKES[i][1];
+                const float y = 0.15f - (x * x) * 6.0f - std::max(0.0f, -z - 0.05f) * 0.4f;
+                const Vec3 a(x - 0.03f, y - 0.02f, z + 0.025f);
+                const Vec3 b(x + 0.03f, y - 0.02f, z + 0.025f);
+                const Vec3 c(x, y - 0.02f, z - 0.035f);
+                const Vec3 tip(x * 1.3f, y + SPIKES[i][2], z - SPIKES[i][3]);
+                meshOutwardRefCenter = Vec3(x, y - 0.03f, z);
+                glBegin(GL_TRIANGLES);
+                emitOutwardTriangle(a, b, tip); emitOutwardTriangle(b, c, tip); emitOutwardTriangle(c, a, tip);
+                glEnd();
+                if (i == 6) {
+                    meshOutwardRefCenter = Vec3(-x, y - 0.03f, z);
+                    glBegin(GL_TRIANGLES);
+                    emitOutwardTriangle(Vec3(-a.x, a.y, a.z), Vec3(-b.x, b.y, b.z), Vec3(-tip.x, tip.y, tip.z));
+                    emitOutwardTriangle(Vec3(-b.x, b.y, b.z), Vec3(-c.x, c.y, c.z), Vec3(-tip.x, tip.y, tip.z));
+                    emitOutwardTriangle(Vec3(-c.x, c.y, c.z), Vec3(-a.x, a.y, a.z), Vec3(-tip.x, tip.y, tip.z));
+                    glEnd();
+                }
+            }
+            break;
+        }
+        case 3:
+            drawHairCap(1.06f, 0.30f);
+            drawLimbPrism(Vec3(0.0f, 0.07f, -0.12f), Vec3(0.0f, -0.02f, -0.19f), 0.035f, 0.032f, 5, Vec3(0.0f, 1.0f, 0.0f));
+            drawLimbPrism(Vec3(0.0f, -0.02f, -0.19f), Vec3(0.0f, -0.16f, -0.18f), 0.032f, 0.012f, 5, Vec3(0.0f, 1.0f, 0.0f));
+            break;
+        case 4:
+            drawHairCap(1.09f, 0.0f);
+            glPushMatrix();
+            glTranslatef(0.0f, 0.06f, 0.155f);
+            glRotatef(-8.0f, 1.0f, 0.0f, 0.0f);
+            drawCenteredBox(0.17f, 0.014f, 0.10f);
+            glPopMatrix();
+            break;
+        default:
+            break;
+    }
+}
+
+void drawHead(const Appearance& look, const float* skinColor, float damageRatio) {
+    OctRing headRings[5];
+    for (int i = 0; i < 5; ++i) headRings[i] = baseHeadRing(i);
+    const Vec3 crownTop(0.0f, 0.158f, -0.01f);
+    const Vec3 chinBottom(0.0f, -0.14f, 0.02f);
+
+    applyMaterial(skinColor[0], skinColor[1], skinColor[2], 0.08f, 8.0f);
+    loftRings(headRings, 5, &crownTop, &chinBottom, Vec3());
+
+    // Nariz e orelhas
+    {
+        const Vec3 bridge(0.0f, 0.03f, 0.142f), tip(0.0f, -0.035f, 0.178f);
+        const Vec3 leftNostril(-0.024f, -0.045f, 0.147f), rightNostril(0.024f, -0.045f, 0.147f), base(0.0f, -0.05f, 0.15f);
+        applyMaterial(skinColor[0] * 0.95f, skinColor[1] * 0.92f, skinColor[2] * 0.92f, 0.08f, 8.0f);
+        meshOutwardRefCenter = Vec3(0.0f, -0.02f, 0.12f);
+        glBegin(GL_TRIANGLES);
+        emitOutwardTriangle(bridge, rightNostril, tip);
+        emitOutwardTriangle(bridge, tip, leftNostril);
+        emitOutwardTriangle(tip, rightNostril, base);
+        emitOutwardTriangle(tip, base, leftNostril);
+        glEnd();
     }
 
-    // ---- Bracos (IK especifica por golpe) e luvas (pronacao/supinacao) ----
-    for (int h = 0; h < 2; ++h) {
-        float side = h == 0 ? -1.0f : 1.0f;
-        const Hand& hd = f.hands[h];
-        Vec3 S = f.shoulderPos(h);
-        Vec3 G = hd.pos;
+    applyMaterial(skinColor[0] * 0.9f, skinColor[1] * 0.85f, skinColor[2] * 0.85f, 0.05f, 6.0f);
+    for (int side = -1; side <= 1; side += 2) {
+        const Vec3 a(side * 0.116f, 0.025f, 0.0f), b(side * 0.116f, -0.045f, -0.004f);
+        const Vec3 c(side * 0.138f, -0.010f, -0.022f), d(side * 0.120f, 0.020f, -0.034f);
+        meshOutwardRefCenter = Vec3(0.0f, -0.01f, -0.01f);
+        glBegin(GL_TRIANGLES);
+        emitOutwardTriangle(a, b, c); emitOutwardTriangle(a, c, d); emitOutwardTriangle(b, d, c);
+        glEnd();
+    }
 
-        // Posicao do cotovelo adaptada a biomecanica individual de cada golpe
-        float act = (hd.phase == HAND_WINDUP) ? easeInOut(hd.t)
-                  : (hd.phase == HAND_EXTEND) ? 1.0f
-                  : (hd.phase == HAND_RETRACT ? (1.0f - easeInOut(hd.t)) : 0.0f);
-        float ext = hd.extension();
-        Vec3 poleIdle = S + R * (side * 0.34f) + U * -0.52f + F * -0.15f;
-        Vec3 polePunch = poleIdle;
-        switch (hd.type) {
-            case RETO:   polePunch = S + R * (side * (0.38f + 0.16f * ext)) + U * (-0.42f + 0.14f * ext) + F * -0.05f; break;
-            case GANCHO: polePunch = S + R * (side * 0.78f) + U * 0.04f + F * 0.10f; break; // cotovelo alto horizontal
-            case UPPER:  polePunch = S + R * (side * 0.20f) + U * -0.72f + F * 0.24f; break; // cotovelo encaixado por baixo
-            case CORPO:  polePunch = S + R * (side * 0.52f) + U * -0.56f + F * 0.10f; break; // angulo diagonal nas costelas
-            default: break;
-        }
-        Vec3 pole = lerp(poleIdle, polePunch, act);
-        Vec3 E = solveElbow(S, G, 0.31f * std::sqrt(bulk), 0.30f, pole);
-        Vec3 armDir = normalize(G - E);
-        Vec3 wrist = G - armDir * 0.13f;
-        mat(sk[0], sk[1], sk[2], 0.08f, 8);
-        if (mode == DRAW_FULL) {   // deltoide
-            glPushMatrix(); translate(S); blob(0.074f * bulk, 0.07f * bulk, 0.074f * bulk, 7, 4, 50 + h, 0.03f); glPopMatrix();
-        }
-        prism(S, E, 0.064f * bulk, 0.05f * bulk, 5, F);
-        blobAt(E, 0.05f * bulk, 5, 3, 52 + h);
-        prism(E, wrist, 0.052f * bulk, 0.042f, 5, F);
+    drawEyesAndBrows(look, damageRatio);
+    drawFacialInjuries(skinColor, damageRatio);
 
-        if (f.useMitts && L.mitts) {
-            mittPad(G, -F, h == litMitt);
+    if (look.beard) {
+        applyMaterial(look.hair[0], look.hair[1], look.hair[2], 0.02f, 4.0f);
+        OctRing beardRings[3] = {
+            scaleRing(headRings[2], 1.05f, 1.0f, 1.05f),
+            scaleRing(headRings[3], 1.08f, 1.0f, 1.08f),
+            scaleRing(headRings[4], 1.10f, 1.05f, 1.10f)
+        };
+        beardRings[0].v[0] = headRings[2].v[0] + Vec3(0.0f, -0.035f, 0.005f);
+        static constexpr int FRONT_FACE_INDICES[5] = { 6, 7, 0, 1, 2 };
+        const Vec3 beardBottom(0.0f, -0.165f, 0.06f);
+        loftPartialRings(beardRings, 3, FRONT_FACE_INDICES, 5, &beardBottom, Vec3(0.0f, -0.06f, 0.0f));
+    }
+
+    // Protetor bucal
+    applyMaterial(0.5f, 0.08f, 0.1f, 0.1f, 10.0f);
+    const float mouthZShift = look.beard ? 0.012f : 0.0f;
+    drawSurfaceDecal(Vec3(-0.032f, -0.088f, 0.134f + mouthZShift), Vec3(0.032f, -0.088f, 0.134f + mouthZShift),
+                     Vec3(0.028f, -0.104f, 0.128f + mouthZShift), Vec3(-0.028f, -0.104f, 0.128f + mouthZShift), 0.005f);
+
+    drawHairStyle(look, headRings, crownTop);
+}
+
+// ---------------------------------------------------------------------------
+// Sub-partes do modelo hierarquico do lutador
+// ---------------------------------------------------------------------------
+void computeDamagedSkinColor(const Fighter& fighter, const Appearance& look, float damageRatio, float outSkin[3]) {
+    const float hitFlashBoost = fighter.hitFlash * 3.0f;
+    outSkin[0] = clampf(lerpf(look.skin[0], 0.75f, damageRatio * 0.30f) + hitFlashBoost * 0.30f, 0.0f, 1.0f);
+    outSkin[1] = clampf(lerpf(look.skin[1], 0.35f, damageRatio * 0.35f), 0.0f, 1.0f);
+    outSkin[2] = clampf(lerpf(look.skin[2], 0.40f, damageRatio * 0.25f), 0.0f, 1.0f);
+}
+
+void drawFighterLegs(const Fighter& fighter, const Appearance& look, const float* skinColor,
+                     const Vec3& hips, const Vec3& spineUp, const Vec3& bodyRight) {
+    const Vec3 rightAxis = fighter.right();
+    const Vec3 forwardAxis = fighter.fwd();
+    const Vec3 upAxis(0.0f, 1.0f, 0.0f);
+    const float bulk = fighter.bulk;
+
+    const Vec3 leftFoot  = fighter.local(-0.17f * bulk, 0.0f,  0.12f);
+    const Vec3 rightFoot = fighter.local( 0.17f * bulk, 0.0f, -0.10f);
+
+    for (int legIdx = 0; legIdx < 2; ++legIdx) {
+        const float side = (legIdx == 0) ? -1.0f : 1.0f;
+        const Vec3 hipJoint = hips + bodyRight * (side * 0.10f * bulk);
+        const Vec3 footPos = (legIdx == 0) ? leftFoot : rightFoot;
+        const Vec3 anklePos = footPos + Vec3(0.0f, 0.08f, 0.0f);
+        const Vec3 kneePos = solveTwoBoneJoint(hipJoint, anklePos, 0.47f, 0.47f,
+                                               hipJoint + forwardAxis * 1.0f + Vec3(0.0f, -0.3f, 0.0f));
+
+        applyMaterial(skinColor[0], skinColor[1], skinColor[2], 0.08f, 8.0f);
+        drawLimbPrism(hipJoint, kneePos, 0.08f * bulk, 0.058f * bulk, 5, forwardAxis);
+        drawFacetedBlobAt(kneePos, 0.058f * bulk, 5, 3, 40 + legIdx);
+        drawLimbPrism(kneePos, anklePos, 0.06f * bulk, 0.04f, 5, forwardAxis);
+
+        applyMaterial(0.12f, 0.12f, 0.15f, 0.1f, 10.0f);
+        glPushMatrix();
+        glTranslateVec(footPos + Vec3(0.0f, 0.045f, 0.0f) + forwardAxis * 0.04f);
+        multLocalFrame(Vec3(), rightAxis, upAxis, forwardAxis);
+        drawCenteredBox(0.11f, 0.09f, 0.26f);
+        glPopMatrix();
+
+        applyMaterial(0.9f, 0.9f, 0.9f, 0.05f, 6.0f);
+        drawLimbPrism(anklePos - Vec3(0.0f, 0.02f, 0.0f), anklePos + Vec3(0.0f, 0.04f, 0.0f), 0.046f, 0.044f, 5, forwardAxis);
+
+        applyMaterial(look.shorts[0], look.shorts[1], look.shorts[2], 0.1f, 10.0f);
+        drawLimbPrism(hipJoint + spineUp * 0.04f, lerp(hipJoint, kneePos, 0.42f), 0.105f * bulk, 0.096f * bulk, 6, forwardAxis);
+    }
+}
+
+void drawFighterShortsAndTorso(const Appearance& look, const float* skinColor, float bulk, float damageRatio,
+                               const Vec3& hips, const Vec3& spineUp, const Vec3& bodyRight, const Vec3& bodyForward) {
+    glPushMatrix();
+    multLocalFrame(hips + spineUp * 0.03f, bodyRight, spineUp, bodyForward);
+
+    // Calcao
+    {
+        const OctRing shortsRings[4] = {
+            makeOvalRing( 0.13f, 0.185f * bulk, 0.135f * bulk, 0.130f * bulk),
+            makeOvalRing( 0.08f, 0.192f * bulk, 0.140f * bulk, 0.135f * bulk),
+            makeOvalRing(-0.06f, 0.215f * bulk, 0.155f * bulk, 0.160f * bulk),
+            makeOvalRing(-0.17f, 0.200f * bulk, 0.140f * bulk, 0.150f * bulk)
+        };
+        const Vec3 shortsBottom(0.0f, -0.19f, 0.0f);
+        applyMaterial(0.94f, 0.93f, 0.90f, 0.05f, 6.0f);
+        loftRings(shortsRings, 2, nullptr, nullptr, Vec3(0.0f, 0.10f, 0.0f));
+        applyMaterial(look.shorts[0], look.shorts[1], look.shorts[2], 0.1f, 10.0f);
+        loftRings(shortsRings + 1, 3, nullptr, &shortsBottom, Vec3(0.0f, -0.05f, 0.0f));
+
+        applyMaterial(std::min(1.0f, look.shorts[0] * 0.5f + 0.45f),
+                      std::min(1.0f, look.shorts[1] * 0.5f + 0.45f),
+                      std::min(1.0f, look.shorts[2] * 0.5f + 0.45f), 0.05f, 6.0f);
+        for (int side = -1; side <= 1; side += 2) {
+            drawSurfaceDecal(Vec3(side * 0.200f * bulk,  0.07f,  0.03f), Vec3(side * 0.200f * bulk,  0.07f, -0.03f),
+                             Vec3(side * 0.212f * bulk, -0.12f, -0.03f), Vec3(side * 0.212f * bulk, -0.12f,  0.03f), 0.006f);
+        }
+    }
+
+    // Tronco
+    {
+        const OctRing torsoRings[5] = {
+            makeSymmetricRing(Vec3(0, 0.06f, 0.110f * bulk), Vec3(0.12f * bulk, 0.06f, 0.090f * bulk), Vec3(0.165f * bulk, 0.06f, 0.00f), Vec3(0.12f * bulk, 0.06f, -0.09f * bulk), Vec3(0, 0.06f, -0.10f * bulk)),
+            makeSymmetricRing(Vec3(0, 0.20f, 0.128f * bulk), Vec3(0.12f * bulk, 0.20f, 0.100f * bulk), Vec3(0.175f * bulk, 0.21f, 0.00f), Vec3(0.13f * bulk, 0.20f, -0.10f * bulk), Vec3(0, 0.20f, -0.11f * bulk)),
+            makeSymmetricRing(Vec3(0, 0.31f, 0.130f * bulk), Vec3(0.10f * bulk, 0.32f, 0.152f * bulk), Vec3(0.200f * bulk, 0.34f, 0.01f), Vec3(0.15f * bulk, 0.34f, -0.11f * bulk), Vec3(0, 0.34f, -0.12f * bulk)),
+            makeSymmetricRing(Vec3(0, 0.44f, 0.120f * bulk), Vec3(0.13f * bulk, 0.45f, 0.120f * bulk), Vec3(0.235f * bulk, 0.45f, 0.00f), Vec3(0.16f * bulk, 0.46f, -0.10f * bulk), Vec3(0, 0.46f, -0.11f * bulk)),
+            makeSymmetricRing(Vec3(0, 0.52f, 0.050f),        Vec3(0.06f * bulk, 0.53f, 0.050f),        Vec3(0.100f * bulk, 0.54f, 0.00f), Vec3(0.07f * bulk, 0.53f, -0.06f),        Vec3(0, 0.52f, -0.07f)),
+        };
+        const Vec3 torsoTop(0.0f, 0.55f, 0.0f);
+        const Vec3 torsoBottom(0.0f, 0.0f, 0.0f);
+        applyMaterial(skinColor[0], skinColor[1], skinColor[2], 0.08f, 8.0f);
+        loftRings(torsoRings, 5, &torsoTop, &torsoBottom, Vec3(0.0f, 0.28f, 0.0f));
+
+        applyMaterial(skinColor[0] * 0.82f, skinColor[1] * 0.78f, skinColor[2] * 0.78f, 0.02f, 4.0f);
+        drawSurfaceDecal(Vec3(-0.006f, 0.29f, 0.131f * bulk), Vec3(0.006f, 0.29f, 0.131f * bulk),
+                         Vec3(0.006f, 0.10f, 0.120f * bulk), Vec3(-0.006f, 0.10f, 0.120f * bulk), 0.004f);
+
+        if (damageRatio > 0.5f) {
+            applyMaterial(0.70f, 0.25f, 0.28f, 0.05f, 6.0f);
+            drawSurfaceDecal(Vec3(-0.17f * bulk, 0.25f, 0.06f), Vec3(-0.10f * bulk, 0.27f, 0.11f * bulk),
+                             Vec3(-0.10f * bulk, 0.20f, 0.11f * bulk), Vec3(-0.16f * bulk, 0.19f, 0.06f), 0.006f);
+        }
+    }
+    glPopMatrix();
+}
+
+Vec3 computePunchElbowPole(const Hand& hand, const Vec3& shoulder, float sideSign,
+                           const Vec3& rightAxis, const Vec3& upAxis, const Vec3& forwardAxis) {
+    const float phaseBlend = (hand.phase == HAND_WINDUP) ? easeInOut(hand.t)
+                           : (hand.phase == HAND_EXTEND) ? 1.0f
+                           : (hand.phase == HAND_RETRACT ? (1.0f - easeInOut(hand.t)) : 0.0f);
+    const float ext = hand.extension();
+    const Vec3 idlePole = shoulder + rightAxis * (sideSign * 0.34f) + upAxis * -0.52f + forwardAxis * -0.15f;
+
+    Vec3 activePole = idlePole;
+    switch (hand.type) {
+        case RETO:   activePole = shoulder + rightAxis * (sideSign * (0.38f + 0.16f * ext)) + upAxis * (-0.42f + 0.14f * ext) + forwardAxis * -0.05f; break;
+        case GANCHO: activePole = shoulder + rightAxis * (sideSign * 0.78f) + upAxis * 0.04f + forwardAxis * 0.10f; break;
+        case UPPER:  activePole = shoulder + rightAxis * (sideSign * 0.20f) + upAxis * -0.72f + forwardAxis * 0.24f; break;
+        case CORPO:  activePole = shoulder + rightAxis * (sideSign * 0.52f) + upAxis * -0.56f + forwardAxis * 0.10f; break;
+        default: break;
+    }
+    return lerp(idlePole, activePole, phaseBlend);
+}
+
+Vec3 computePunchWristUpHint(const Hand& hand, const Vec3& armDir, float sideSign,
+                             const Vec3& rightAxis, const Vec3& spineUp, const Vec3& forwardAxis) {
+    const Vec3 inward = rightAxis * (-sideSign);
+    const Vec3 outward = rightAxis * sideSign;
+    const Vec3 idleUp = normalize(spineUp + inward * 0.16f);
+
+    Vec3 punchUp = idleUp;
+    switch (hand.type) {
+        case RETO:   punchUp = normalize(spineUp * 0.30f + inward * 0.95f); break;
+        case GANCHO: punchUp = normalize(spineUp * 0.52f + inward * 0.85f); break;
+        case UPPER:  punchUp = normalize(-forwardAxis * 0.82f + outward * 0.48f - spineUp * 0.25f); break;
+        case CORPO:  punchUp = normalize(spineUp * 0.62f + outward * 0.55f - forwardAxis * 0.45f); break;
+        default: break;
+    }
+
+    Vec3 blendedUp = normalize(lerp(idleUp, punchUp, hand.extension()));
+    return (length(cross(armDir, blendedUp)) < 0.25f) ? spineUp : blendedUp;
+}
+
+void computeGloveColors(const Fighter& fighter, const Hand& hand, const Appearance& look,
+                        float outBaseColor[3], RgbColor& outEmission) {
+    outBaseColor[0] = look.gloves[0];
+    outBaseColor[1] = look.gloves[1];
+    outBaseColor[2] = look.gloves[2];
+    outEmission = { 0.0f, 0.0f, 0.0f };
+
+    const bool showOpponentTelegraph = !fighter.isPlayer &&
+                                       (hand.phase == HAND_WINDUP || (hand.phase == HAND_EXTEND && hand.t < 0.25f));
+    if (showOpponentTelegraph) {
+        const RgbColor telegraph = punchTelegraphColor(hand.type);
+        const float weight = (hand.phase == HAND_WINDUP) ? (0.55f + 0.45f * hand.t) : (1.0f - hand.t / 0.25f);
+        const float pulse = 0.82f + 0.18f * std::sin(sceneTime * 28.0f);
+        const float colorBlend = clampf(0.88f * weight, 0.0f, 0.90f);
+
+        outBaseColor[0] = lerpf(outBaseColor[0], telegraph.r, colorBlend);
+        outBaseColor[1] = lerpf(outBaseColor[1], telegraph.g, colorBlend);
+        outBaseColor[2] = lerpf(outBaseColor[2], telegraph.b, colorBlend);
+
+        const float emitStrength = (0.38f + 0.42f * weight) * pulse;
+        outEmission = { telegraph.r * emitStrength, telegraph.g * emitStrength, telegraph.b * emitStrength };
+    }
+
+    if (fighter.furyTimer > 0.0f) {
+        outEmission.r += 0.45f;
+        outEmission.g += 0.05f;
+    }
+}
+
+void drawFighterArmsAndGloves(const Fighter& fighter, const Appearance& look, const float* skinColor,
+                              DrawMode mode, int litMittHand, const Vec3& spineUp) {
+    const Vec3 rightAxis = fighter.right();
+    const Vec3 forwardAxis = fighter.fwd();
+    const Vec3 upAxis(0.0f, 1.0f, 0.0f);
+    const float bulk = fighter.bulk;
+
+    for (int handIdx = 0; handIdx < 2; ++handIdx) {
+        const float sideSign = (handIdx == 0) ? -1.0f : 1.0f;
+        const Hand& hand = fighter.hands[handIdx];
+        const Vec3 shoulder = fighter.shoulderPos(handIdx);
+        const Vec3 glovePos = hand.pos;
+
+        const Vec3 elbowPole = computePunchElbowPole(hand, shoulder, sideSign, rightAxis, upAxis, forwardAxis);
+        const Vec3 elbow = solveTwoBoneJoint(shoulder, glovePos, 0.31f * std::sqrt(bulk), 0.30f, elbowPole);
+        const Vec3 armDir = normalize(glovePos - elbow);
+        const Vec3 wrist = glovePos - armDir * 0.13f;
+
+        applyMaterial(skinColor[0], skinColor[1], skinColor[2], 0.08f, 8.0f);
+        if (mode == DRAW_FULL_BODY) {
+            glPushMatrix();
+            glTranslateVec(shoulder);
+            drawFacetedBlob(0.074f * bulk, 0.07f * bulk, 0.074f * bulk, 7, 4, 50 + handIdx, 0.03f);
+            glPopMatrix();
+        }
+        drawLimbPrism(shoulder, elbow, 0.064f * bulk, 0.05f * bulk, 5, forwardAxis);
+        drawFacetedBlobAt(elbow, 0.05f * bulk, 5, 3, 52 + handIdx);
+        drawLimbPrism(elbow, wrist, 0.052f * bulk, 0.042f, 5, forwardAxis);
+
+        if (fighter.useMitts && look.mitts) {
+            drawCoachMittPad(glovePos, -forwardAxis, handIdx == litMittHand);
             continue;
         }
 
-        // Rotacao do punho/luva individual de cada golpe (pronacao no direto, giro no gancho, supinacao no uppercut)
-        Vec3 inward = R * (-side), outward = R * side;
-        Vec3 upIdle = normalize(spineUp + inward * 0.16f);
-        Vec3 upPunch = upIdle;
-        switch (hd.type) {
-            case RETO:   upPunch = normalize(spineUp * 0.30f + inward * 0.95f); break;
-            case GANCHO: upPunch = normalize(spineUp * 0.52f + inward * 0.85f); break;
-            case UPPER:  upPunch = normalize(-F * 0.82f + outward * 0.48f - spineUp * 0.25f); break;
-            case CORPO:  upPunch = normalize(spineUp * 0.62f + outward * 0.55f - F * 0.45f); break;
-            default: break;
-        }
-        Vec3 upHint = normalize(lerp(upIdle, upPunch, ext));
-        if (length(cross(armDir, upHint)) < 0.25f) upHint = spineUp;
-
-        // Diferenciacao nitida de cores nas luvas do adversario para indicar o golpe pretendido
-        float gCol[3] = { L.gloves[0], L.gloves[1], L.gloves[2] };
-        float er = 0, eg = 0, eb = 0;
-        if (!f.isPlayer && (hd.phase == HAND_WINDUP || (hd.phase == HAND_EXTEND && hd.t < 0.25f))) {
-            float tr, tg, tb;
-            telegraphColor(hd.type, tr, tg, tb);
-            float w = (hd.phase == HAND_WINDUP) ? (0.55f + 0.45f * hd.t) : (1.0f - hd.t / 0.25f);
-            float pulse = 0.82f + 0.18f * std::sin(gTime * 28.0f);
-            float blend = clampf(0.88f * w, 0.0f, 0.90f);
-            gCol[0] = lerpf(gCol[0], tr, blend);
-            gCol[1] = lerpf(gCol[1], tg, blend);
-            gCol[2] = lerpf(gCol[2], tb, blend);
-            float em = (0.38f + 0.42f * w) * pulse;
-            er = tr * em; eg = tg * em; eb = tb * em;
-        }
-        if (f.furyTimer > 0) { er += 0.45f; eg += 0.05f; }
-        glove(G, armDir, upHint, side, gCol, er, eg, eb);
+        const Vec3 wristUpHint = computePunchWristUpHint(hand, armDir, sideSign, rightAxis, spineUp, forwardAxis);
+        float gloveBaseColor[3];
+        RgbColor gloveEmission;
+        computeGloveColors(fighter, hand, look, gloveBaseColor, gloveEmission);
+        drawBoxingGlove(glovePos, armDir, wristUpHint, sideSign, gloveBaseColor, gloveEmission);
     }
-    if (cull) glEnable(GL_CULL_FACE);
+}
+
+void drawFighter(const Fighter& fighter, const Appearance& look, DrawMode mode, int litMittHand = -1) {
+    const float damageRatio = 1.0f - clampf(fighter.hp / fighter.maxHp, 0.0f, 1.0f);
+    float skinColor[3];
+    computeDamagedSkinColor(fighter, look, damageRatio, skinColor);
+
+    const GLboolean wasCulling = glIsEnabled(GL_CULL_FACE);
+    glDisable(GL_CULL_FACE);
+
+    const Vec3 head = fighter.headPos();
+    Vec3 hips = fighter.local(fighter.lean * 0.05f, 0.95f - fighter.duck * 0.15f - fighter.punchDip() * 0.55f, 0.0f);
+    if (fighter.downAnim > 0.001f) {
+        hips = lerp(hips, fighter.local(0.0f, 0.2f, -0.35f), easeInOut(fighter.downAnim));
+    }
+
+    const Vec3 spineUp = normalize(head - hips);
+    const Vec3 baseForward = normalize(cross(spineUp, fighter.right()));
+    const Vec3 baseRight = normalize(cross(baseForward, spineUp));
+
+    const float twistAngle = fighter.torsoTwist() * 0.85f;
+    const float cosTw = std::cos(twistAngle);
+    const float sinTw = std::sin(twistAngle);
+    const Vec3 bodyRight = normalize(baseRight * cosTw + baseForward * sinTw);
+    const Vec3 bodyForward = normalize(baseForward * cosTw - baseRight * sinTw);
+
+    if (mode == DRAW_FULL_BODY) {
+        drawFighterLegs(fighter, look, skinColor, hips, spineUp, bodyRight);
+        drawFighterShortsAndTorso(look, skinColor, fighter.bulk, damageRatio, hips, spineUp, bodyRight, bodyForward);
+
+        applyMaterial(skinColor[0], skinColor[1], skinColor[2], 0.08f, 8.0f);
+        drawLimbPrism(hips + spineUp * 0.52f, head - spineUp * 0.08f, 0.07f * fighter.bulk, 0.06f, 6, bodyForward);
+
+        const Vec3 headUp = normalize(spineUp - fighter.snap * 2.5f);
+        const Vec3 headForward = normalize(cross(headUp, baseRight));
+        const Vec3 headRight = normalize(cross(headForward, headUp));
+        glPushMatrix();
+        multLocalFrame(head, headRight, headUp, headForward);
+        drawHead(look, skinColor, damageRatio);
+        glPopMatrix();
+    }
+
+    drawFighterArmsAndGloves(fighter, look, skinColor, mode, litMittHand, spineUp);
+    if (wasCulling) glEnable(GL_CULL_FACE);
 }
 
 // ---------------------------------------------------------------------------
-// SACO DECORATIVO DA ACADEMIA
+// Cenario: ringue, arquibancada, trelica de luzes e academia
 // ---------------------------------------------------------------------------
-static void drawDecoBag() {
-    Vec3 anchor(-4.5f, 4.0f, -3.5f), c(-4.5f, 1.35f, -3.5f);
-    Vec3 top = c + Vec3(0, 0.55f, 0), bot = c - Vec3(0, 0.55f, 0);
-    mat(0.6f, 0.6f, 0.65f, 0.9f, 80);
-    limb(anchor, top + Vec3(0, 0.12f, 0), 0.012f, 0.012f, 6);
-    for (int s = -1; s <= 1; s += 2) limb(top + Vec3(0, 0.12f, 0), top + Vec3((float)s * 0.18f, 0, 0), 0.008f, 0.008f, 5);
-    tex(TEX_BAG);
-    mat(0.55f, 0.12f, 0.1f, 0.35f, 25);
-    limb(bot, top, 0.26f, 0.26f, 22);
-    notex();
-    mat(0.45f, 0.1f, 0.08f, 0.35f, 25);
-    glPushMatrix(); translate(top); glScalef(0.26f, 0.06f, 0.26f); sphere(1, 18, 8); glPopMatrix();
-    glPushMatrix(); translate(bot); glScalef(0.26f, 0.08f, 0.26f); sphere(1, 18, 8); glPopMatrix();
+void drawDecorGymBag() {
+    const Vec3 anchor(-4.5f, 4.0f, -3.5f);
+    const Vec3 bagCenter(-4.5f, 1.35f, -3.5f);
+    const Vec3 bagTop = bagCenter + Vec3(0.0f, 0.55f, 0.0f);
+    const Vec3 bagBottom = bagCenter - Vec3(0.0f, 0.55f, 0.0f);
+
+    applyMaterial(0.6f, 0.6f, 0.65f, 0.9f, 80.0f);
+    drawCylinderSegment(anchor, bagTop + Vec3(0.0f, 0.12f, 0.0f), 0.012f, 0.012f, 6);
+    for (int side = -1; side <= 1; side += 2) {
+        drawCylinderSegment(bagTop + Vec3(0.0f, 0.12f, 0.0f), bagTop + Vec3(side * 0.18f, 0.0f, 0.0f), 0.008f, 0.008f, 5);
+    }
+
+    bindSceneTexture(TEX_BAG);
+    applyMaterial(0.55f, 0.12f, 0.10f, 0.35f, 25.0f);
+    drawCylinderSegment(bagBottom, bagTop, 0.26f, 0.26f, 22);
+    unbindSceneTexture();
+
+    applyMaterial(0.45f, 0.10f, 0.08f, 0.35f, 25.0f);
+    glPushMatrix(); glTranslateVec(bagTop);    glScalef(0.26f, 0.06f, 0.26f); drawSphere(1.0f, 18, 8); glPopMatrix();
+    glPushMatrix(); glTranslateVec(bagBottom); glScalef(0.26f, 0.08f, 0.26f); drawSphere(1.0f, 18, 8); glPopMatrix();
 }
 
-// ---------------------------------------------------------------------------
-// ARENA / ACADEMIA
-// ---------------------------------------------------------------------------
-static const float RX0 = -3.0f, RX1 = 3.0f, RZ0 = -3.6f, RZ1 = 2.4f;
-static const float RCX = 0.0f, RCZ = -0.6f;
-
-static void drawRing(bool writeStencil) {
-    // Lona: escreve 1 no stencil (so ali as sombras serao desenhadas)
-    if (writeStencil) {
+void drawBoxingRing(bool markStencilFloor) {
+    if (markStencilFloor) {
         glEnable(GL_STENCIL_TEST);
         glStencilFunc(GL_ALWAYS, 1, 0xFF);
         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
     }
-    tex(TEX_CANVAS);
-    mat(1, 1, 1, 0.08f, 6);
-    gridFloor(RX0, RZ0, RX1, RZ1, 0.0f, 28, 0, 1, 1, 0);   // v invertido: logo legivel do lado do jogador
-    if (writeStencil) glDisable(GL_STENCIL_TEST);
+    bindSceneTexture(TEX_CANVAS);
+    applyMaterial(1.0f, 1.0f, 1.0f, 0.08f, 6.0f);
+    drawSubdividedFloor(RING_X_MIN, RING_Z_MIN, RING_X_MAX, RING_Z_MAX, 0.0f, 28, 0.0f, 1.0f, 1.0f, 0.0f);
+    if (markStencilFloor) glDisable(GL_STENCIL_TEST);
 
-    // Saia do ringue
-    tex(TEX_APRON);
-    mat(1, 1, 1, 0.1f, 8);
-    quad(Vec3(RX0, -1, RZ1), Vec3(RX1, -1, RZ1), Vec3(RX1, 0, RZ1), Vec3(RX0, 0, RZ1), 0, 0, 1.2f, 1);
-    quad(Vec3(RX1, -1, RZ0), Vec3(RX0, -1, RZ0), Vec3(RX0, 0, RZ0), Vec3(RX1, 0, RZ0), 0, 0, 1.2f, 1);
-    quad(Vec3(RX1, -1, RZ1), Vec3(RX1, -1, RZ0), Vec3(RX1, 0, RZ0), Vec3(RX1, 0, RZ1), 0, 0, 1.2f, 1);
-    quad(Vec3(RX0, -1, RZ0), Vec3(RX0, -1, RZ1), Vec3(RX0, 0, RZ1), Vec3(RX0, 0, RZ0), 0, 0, 1.2f, 1);
-    notex();
+    bindSceneTexture(TEX_APRON);
+    applyMaterial(1.0f, 1.0f, 1.0f, 0.1f, 8.0f);
+    drawTexturedQuad(Vec3(RING_X_MIN, -1, RING_Z_MAX), Vec3(RING_X_MAX, -1, RING_Z_MAX), Vec3(RING_X_MAX, 0, RING_Z_MAX), Vec3(RING_X_MIN, 0, RING_Z_MAX), 0, 0, 1.2f, 1);
+    drawTexturedQuad(Vec3(RING_X_MAX, -1, RING_Z_MIN), Vec3(RING_X_MIN, -1, RING_Z_MIN), Vec3(RING_X_MIN, 0, RING_Z_MIN), Vec3(RING_X_MAX, 0, RING_Z_MIN), 0, 0, 1.2f, 1);
+    drawTexturedQuad(Vec3(RING_X_MAX, -1, RING_Z_MAX), Vec3(RING_X_MAX, -1, RING_Z_MIN), Vec3(RING_X_MAX, 0, RING_Z_MIN), Vec3(RING_X_MAX, 0, RING_Z_MAX), 0, 0, 1.2f, 1);
+    drawTexturedQuad(Vec3(RING_X_MIN, -1, RING_Z_MIN), Vec3(RING_X_MIN, -1, RING_Z_MAX), Vec3(RING_X_MIN, 0, RING_Z_MAX), Vec3(RING_X_MIN, 0, RING_Z_MIN), 0, 0, 1.2f, 1);
+    unbindSceneTexture();
 
-    // Postes (corner vermelho, azul e dois neutros)
-    const float px = 2.85f, pz0 = -3.45f, pz1 = 2.25f;
-    Vec3 posts[4] = { Vec3(-px, 0, pz0), Vec3(px, 0, pz0), Vec3(px, 0, pz1), Vec3(-px, 0, pz1) };
-    float pc[4][3] = { { 0.8f, 0.1f, 0.1f }, { 0.95f, 0.95f, 0.95f }, { 0.1f, 0.2f, 0.8f }, { 0.95f, 0.95f, 0.95f } };
+    constexpr float POST_X = 2.85f, POST_Z0 = -3.45f, POST_Z1 = 2.25f;
+    const Vec3 postPositions[4] = {
+        Vec3(-POST_X, 0.0f, POST_Z0), Vec3(POST_X, 0.0f, POST_Z0),
+        Vec3( POST_X, 0.0f, POST_Z1), Vec3(-POST_X, 0.0f, POST_Z1)
+    };
+    static constexpr float POST_COLORS[4][3] = {
+        { 0.8f, 0.1f, 0.1f }, { 0.95f, 0.95f, 0.95f }, { 0.1f, 0.2f, 0.8f }, { 0.95f, 0.95f, 0.95f }
+    };
     for (int i = 0; i < 4; ++i) {
-        mat(0.7f, 0.7f, 0.75f, 0.9f, 90);
-        glPushMatrix(); translate(posts[i]); glRotatef(-90, 1, 0, 0); gluCylinder(Q, 0.07f, 0.07f, 1.45f, 14, 1); glPopMatrix();
-        mat(pc[i][0], pc[i][1], pc[i][2], 0.3f, 25);
-        glPushMatrix(); translate(posts[i] + Vec3(0, 0.85f, 0)); box(0.22f, 0.95f, 0.22f); glPopMatrix();
+        applyMaterial(0.7f, 0.7f, 0.75f, 0.9f, 90.0f);
+        glPushMatrix(); glTranslateVec(postPositions[i]); glRotatef(-90.0f, 1.0f, 0.0f, 0.0f); gluCylinder(quadricObj, 0.07f, 0.07f, 1.45f, 14, 1); glPopMatrix();
+        applyMaterial(POST_COLORS[i][0], POST_COLORS[i][1], POST_COLORS[i][2], 0.3f, 25.0f);
+        glPushMatrix(); glTranslateVec(postPositions[i] + Vec3(0.0f, 0.85f, 0.0f)); drawCenteredBox(0.22f, 0.95f, 0.22f); glPopMatrix();
     }
-    // Cordas (3 niveis) com leve curvatura
-    float ropeY[3] = { 0.45f, 0.85f, 1.25f };
-    float rc[3][3] = { { 0.15f, 0.25f, 0.85f }, { 0.95f, 0.95f, 0.95f }, { 0.85f, 0.12f, 0.12f } };
-    for (int l = 0; l < 3; ++l) {
-        mat(rc[l][0], rc[l][1], rc[l][2], 0.5f, 40);
+
+    static constexpr float ROPE_HEIGHTS[3] = { 0.45f, 0.85f, 1.25f };
+    static constexpr float ROPE_COLORS[3][3] = { { 0.15f, 0.25f, 0.85f }, { 0.95f, 0.95f, 0.95f }, { 0.85f, 0.12f, 0.12f } };
+    for (int level = 0; level < 3; ++level) {
+        applyMaterial(ROPE_COLORS[level][0], ROPE_COLORS[level][1], ROPE_COLORS[level][2], 0.5f, 40.0f);
         for (int i = 0; i < 4; ++i) {
-            Vec3 a = posts[i] + Vec3(0, ropeY[l], 0), b = posts[(i + 1) % 4] + Vec3(0, ropeY[l], 0);
-            Vec3 m = (a + b) * 0.5f + Vec3(0, -0.04f, 0);
-            limb(a, m, 0.022f, 0.022f, 8);
-            limb(m, b, 0.022f, 0.022f, 8);
+            const Vec3 ropeA = postPositions[i] + Vec3(0.0f, ROPE_HEIGHTS[level], 0.0f);
+            const Vec3 ropeB = postPositions[(i + 1) % 4] + Vec3(0.0f, ROPE_HEIGHTS[level], 0.0f);
+            const Vec3 sagMid = (ropeA + ropeB) * 0.5f + Vec3(0.0f, -0.04f, 0.0f);
+            drawCylinderSegment(ropeA, sagMid, 0.022f, 0.022f, 8);
+            drawCylinderSegment(sagMid, ropeB, 0.022f, 0.022f, 8);
         }
     }
 }
 
-// Arquibancada com descarte por frustum. Retorna quantas secoes desenhou.
-static void drawCrowd(const Game& g, int& drawn, int& total) {
-    drawn = total = 0;
-    Vec3 eye = g.cam.eye;
-    Vec3 fwd = normalize(g.cam.target - g.cam.eye);
-    float aspect = g.winW / (float)std::max(1, g.winH);
-    float tv = std::tan(g.cam.fov * 0.5f * DEG2RAD);
-    float halfDiag = std::atan(tv * std::sqrt(1 + aspect * aspect));
+void drawArenaCrowd(const Game& gameRef, int& outDrawnSections, int& outTotalSections) {
+    outDrawnSections = 0;
+    outTotalSections = 0;
 
-    tex(TEX_CROWD);
-    const int segs = 4;
-    const float half = 8.0f;
-    struct Tier { float d0, d1, y0, y1; };
-    Tier tiers[2] = { { 6.5f, 11.0f, -0.9f, 2.6f }, { 11.4f, 16.0f, 3.0f, 7.6f } };
-    int idx = 0;
+    const Vec3 camEye = gameRef.cam.eye;
+    const Vec3 camForward = normalize(gameRef.cam.target - gameRef.cam.eye);
+    const float aspect = gameRef.winW / static_cast<float>(std::max(1, gameRef.winH));
+    const float tanHalfVert = std::tan(gameRef.cam.fov * 0.5f * DEG2RAD);
+    const float frustumConeAngle = std::atan(tanHalfVert * std::sqrt(1.0f + aspect * aspect));
+
+    bindSceneTexture(TEX_CROWD);
+    constexpr int SEGMENTS_PER_SIDE = 4;
+    constexpr float HALF_SPAN = 8.0f;
+    struct BleacherTier { float nearDist, farDist, bottomY, topY; };
+    static constexpr BleacherTier TIERS[2] = { { 6.5f, 11.0f, -0.9f, 2.6f }, { 11.4f, 16.0f, 3.0f, 7.6f } };
+
+    int sectionIndex = 0;
+    const Vec3 ringCenter(RING_CENTER_X, 0.0f, RING_CENTER_Z);
     for (int side = 0; side < 4; ++side) {
-        // direcao para fora (n) e tangente (t) do lado
-        Vec3 n = side == 0 ? Vec3(0, 0, 1) : side == 1 ? Vec3(0, 0, -1) : side == 2 ? Vec3(1, 0, 0) : Vec3(-1, 0, 0);
-        Vec3 t = cross(Vec3(0, 1, 0), n);
-        Vec3 C(RCX, 0, RCZ);
-        for (int ti = 0; ti < 2; ++ti) {
-            const Tier& T = tiers[ti];
-            for (int s = 0; s < segs; ++s, ++idx) {
-                ++total;
-                float a = -half + s * (2 * half / segs), b = a + 2 * half / segs;
-                Vec3 p0 = C + n * T.d0 + t * a + Vec3(0, T.y0, 0);
-                Vec3 p1 = C + n * T.d0 + t * b + Vec3(0, T.y0, 0);
-                Vec3 p2 = C + n * T.d1 + t * b + Vec3(0, T.y1, 0);
-                Vec3 p3 = C + n * T.d1 + t * a + Vec3(0, T.y1, 0);
-                // --- Teste de visibilidade (cone do frustum x esfera envolvente) ---
-                Vec3 center = (p0 + p1 + p2 + p3) * 0.25f;
-                float radius = length(p2 - p0) * 0.5f;
-                Vec3 toC = center - eye;
-                float dist = length(toC);
-                if (dist > radius) {
-                    float ang = std::acos(clampf(dot(toC / dist, fwd), -1, 1));
-                    float angR = std::asin(clampf(radius / dist, 0, 1));
-                    if (ang - angR > halfDiag) continue;   // fora do campo de visao: nao desenha
+        const Vec3 outward = (side == 0) ? Vec3(0, 0, 1) : (side == 1 ? Vec3(0, 0, -1) : (side == 2 ? Vec3(1, 0, 0) : Vec3(-1, 0, 0)));
+        const Vec3 tangent = cross(Vec3(0.0f, 1.0f, 0.0f), outward);
+
+        for (const BleacherTier& tier : TIERS) {
+            for (int seg = 0; seg < SEGMENTS_PER_SIDE; ++seg, ++sectionIndex) {
+                ++outTotalSections;
+                const float spanA = -HALF_SPAN + seg * (2.0f * HALF_SPAN / SEGMENTS_PER_SIDE);
+                const float spanB = spanA + (2.0f * HALF_SPAN / SEGMENTS_PER_SIDE);
+                const Vec3 p0 = ringCenter + outward * tier.nearDist + tangent * spanA + Vec3(0.0f, tier.bottomY, 0.0f);
+                const Vec3 p1 = ringCenter + outward * tier.nearDist + tangent * spanB + Vec3(0.0f, tier.bottomY, 0.0f);
+                const Vec3 p2 = ringCenter + outward * tier.farDist  + tangent * spanB + Vec3(0.0f, tier.topY, 0.0f);
+                const Vec3 p3 = ringCenter + outward * tier.farDist  + tangent * spanA + Vec3(0.0f, tier.topY, 0.0f);
+
+                // Frustum culling por cone x esfera envolvente
+                const Vec3 sectionCenter = (p0 + p1 + p2 + p3) * 0.25f;
+                const float boundingRadius = length(p2 - p0) * 0.5f;
+                const Vec3 toSection = sectionCenter - camEye;
+                const float dist = length(toSection);
+                if (dist > boundingRadius) {
+                    const float centerAngle = std::acos(clampf(dot(toSection / dist, camForward), -1.0f, 1.0f));
+                    const float angularRadius = std::asin(clampf(boundingRadius / dist, 0.0f, 1.0f));
+                    if (centerAngle - angularRadius > frustumConeAngle) continue;
                 }
-                ++drawn;
-                float bob = std::sin(gTime * 9.0f + idx * 1.7f) * 0.06f * g.crowdHype;
-                float k = 0.75f + 0.25f * g.crowdHype;
-                mat(k, k, k, 0.0f, 1);
-                glPushMatrix(); glTranslatef(0, bob, 0);
-                quad(p0, p1, p2, p3, s * 0.4f, 0, s * 0.4f + 0.4f, 2.0f);   // ordem: aponta para o ringue
+
+                ++outDrawnSections;
+                const float cheerBob = std::sin(sceneTime * 9.0f + sectionIndex * 1.7f) * 0.06f * gameRef.crowdHype;
+                const float brightness = 0.75f + 0.25f * gameRef.crowdHype;
+                applyMaterial(brightness, brightness, brightness, 0.0f, 1.0f);
+                glPushMatrix();
+                glTranslatef(0.0f, cheerBob, 0.0f);
+                drawTexturedQuad(p0, p1, p2, p3, seg * 0.4f, 0.0f, seg * 0.4f + 0.4f, 2.0f);
                 glPopMatrix();
             }
         }
     }
-    notex();
-    // Faixas no alto da arquibancada
-    tex(TEX_BANNER);
-    mat(1, 1, 1, 0, 1, 0.25f, 0.2f, 0.05f);
+    unbindSceneTexture();
+
+    bindSceneTexture(TEX_BANNER);
+    applyMaterial(1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.25f, 0.20f, 0.05f);
     glDisable(GL_CULL_FACE);
-    quad(Vec3(-3, 8.2f, RCZ - 16.2f), Vec3(3, 8.2f, RCZ - 16.2f), Vec3(3, 9.7f, RCZ - 16.2f), Vec3(-3, 9.7f, RCZ - 16.2f), 0, 0, 1, 1);
-    quad(Vec3(3, 8.2f, RCZ + 16.2f), Vec3(-3, 8.2f, RCZ + 16.2f), Vec3(-3, 9.7f, RCZ + 16.2f), Vec3(3, 9.7f, RCZ + 16.2f), 0, 0, 1, 1);
-    notex();
+    drawTexturedQuad(Vec3(-3, 8.2f, RING_CENTER_Z - 16.2f), Vec3(3, 8.2f, RING_CENTER_Z - 16.2f), Vec3(3, 9.7f, RING_CENTER_Z - 16.2f), Vec3(-3, 9.7f, RING_CENTER_Z - 16.2f), 0, 0, 1, 1);
+    drawTexturedQuad(Vec3(3, 8.2f, RING_CENTER_Z + 16.2f), Vec3(-3, 8.2f, RING_CENTER_Z + 16.2f), Vec3(-3, 9.7f, RING_CENTER_Z + 16.2f), Vec3(3, 9.7f, RING_CENTER_Z + 16.2f), 0, 0, 1, 1);
+    unbindSceneTexture();
 }
 
-static void drawTruss(const Game& g, bool gym) {
-    const float y = gym ? 4.6f : 5.4f;
-    mat(0.25f, 0.25f, 0.28f, 0.6f, 50);
-    float x0 = -2.6f, x1 = 2.6f, z0 = -3.2f, z1 = 2.0f;
-    glPushMatrix(); glTranslatef(0, y, z0); box(x1 - x0, 0.15f, 0.15f); glPopMatrix();
-    glPushMatrix(); glTranslatef(0, y, z1); box(x1 - x0, 0.15f, 0.15f); glPopMatrix();
-    glPushMatrix(); glTranslatef(x0, y, (z0 + z1) / 2); box(0.15f, 0.15f, z1 - z0); glPopMatrix();
-    glPushMatrix(); glTranslatef(x1, y, (z0 + z1) / 2); box(0.15f, 0.15f, z1 - z0); glPopMatrix();
-    for (int i = 0; i < 4; ++i) {   // cabos ate o teto
-        float x = (i % 2) ? x1 : x0, z = (i / 2) ? z1 : z0;
-        limb(Vec3(x, y, z), Vec3(x, 12, z), 0.01f, 0.01f, 4);
-    }
-    // Refletores (lente emissiva)
+void drawOverheadLightTruss(bool isGym) {
+    const float trussY = isGym ? 4.6f : 5.4f;
+    constexpr float X0 = -2.6f, X1 = 2.6f, Z0 = -3.2f, Z1 = 2.0f;
+
+    applyMaterial(0.25f, 0.25f, 0.28f, 0.6f, 50.0f);
+    glPushMatrix(); glTranslatef(0.0f, trussY, Z0); drawCenteredBox(X1 - X0, 0.15f, 0.15f); glPopMatrix();
+    glPushMatrix(); glTranslatef(0.0f, trussY, Z1); drawCenteredBox(X1 - X0, 0.15f, 0.15f); glPopMatrix();
+    glPushMatrix(); glTranslatef(X0, trussY, (Z0 + Z1) * 0.5f); drawCenteredBox(0.15f, 0.15f, Z1 - Z0); glPopMatrix();
+    glPushMatrix(); glTranslatef(X1, trussY, (Z0 + Z1) * 0.5f); drawCenteredBox(0.15f, 0.15f, Z1 - Z0); glPopMatrix();
+
     for (int i = 0; i < 4; ++i) {
-        float x = (i % 2) ? x1 - 0.5f : x0 + 0.5f, z = (i / 2) ? z1 - 0.4f : z0 + 0.4f;
-        mat(0.15f, 0.15f, 0.15f, 0.5f, 40);
-        glPushMatrix(); glTranslatef(x, y - 0.1f, z); glRotatef(90, 1, 0, 0); gluCylinder(Q, 0.18f, 0.22f, 0.3f, 16, 1);
-        mat(1, 1, 0.9f, 0, 1, 1.0f, 0.95f, 0.8f);
-        glTranslatef(0, 0, 0.28f); gluDisk(Q, 0, 0.2f, 16, 1);
+        const float x = (i % 2) ? X1 : X0;
+        const float z = (i / 2) ? Z1 : Z0;
+        drawCylinderSegment(Vec3(x, trussY, z), Vec3(x, 12.0f, z), 0.01f, 0.01f, 4);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        const float x = (i % 2) ? (X1 - 0.5f) : (X0 + 0.5f);
+        const float z = (i / 2) ? (Z1 - 0.4f) : (Z0 + 0.4f);
+        applyMaterial(0.15f, 0.15f, 0.15f, 0.5f, 40.0f);
+        glPushMatrix();
+        glTranslatef(x, trussY - 0.1f, z);
+        glRotatef(90.0f, 1.0f, 0.0f, 0.0f);
+        gluCylinder(quadricObj, 0.18f, 0.22f, 0.30f, 16, 1);
+        applyMaterial(1.0f, 1.0f, 0.9f, 0.0f, 1.0f, 1.0f, 0.95f, 0.8f);
+        glTranslatef(0.0f, 0.0f, 0.28f);
+        gluDisk(quadricObj, 0.0f, 0.20f, 16, 1);
         glPopMatrix();
     }
-    (void)g;
 }
 
-// Cones de luz "volumetricos" falsos (mistura aditiva, sem escrever no Z)
-static void drawLightCones(bool gym) {
-    const float y = gym ? 4.3f : 5.1f;
+void drawVolumetricLightCones(bool isGym) {
+    const float apexY = isGym ? 4.3f : 5.1f;
     glDisable(GL_LIGHTING);
-    notex();
+    unbindSceneTexture();
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
+
     for (int i = 0; i < 4; ++i) {
-        float x = (i % 2) ? 2.1f : -2.1f, z = (i / 2) ? 1.6f : -2.8f;
-        Vec3 apex(x, y, z), base(x * 0.35f, 0.0f, RCZ + (z - RCZ) * 0.35f);
+        const float x = (i % 2) ? 2.1f : -2.1f;
+        const float z = (i / 2) ? 1.6f : -2.8f;
+        const Vec3 apex(x, apexY, z);
+        const Vec3 coneBase(x * 0.35f, 0.0f, RING_CENTER_Z + (z - RING_CENTER_Z) * 0.35f);
+
         glBegin(GL_TRIANGLE_FAN);
-        glColor4f(1.0f, 0.95f, 0.8f, gym ? 0.05f : 0.09f);
+        glColor4f(1.0f, 0.95f, 0.8f, isGym ? 0.05f : 0.09f);
         glVertex3f(apex.x, apex.y, apex.z);
         for (int k = 0; k <= 24; ++k) {
-            float a = k / 24.0f * 2 * PI;
+            const float angle = (k / 24.0f) * 2.0f * PI;
             glColor4f(1.0f, 0.95f, 0.8f, 0.0f);
-            glVertex3f(base.x + std::cos(a) * 1.6f, base.y, base.z + std::sin(a) * 1.6f);
+            glVertex3f(coneBase.x + std::cos(angle) * 1.6f, coneBase.y, coneBase.z + std::sin(angle) * 1.6f);
         }
         glEnd();
     }
+
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
 }
 
-static void drawGymProps() {
-    // Paredes de concreto
-    tex(TEX_CONCRETE);
-    mat(0.9f, 0.88f, 0.85f, 0, 1);
-    float d = 7.0f, y0 = -1.0f, y1 = 5.5f;
-    quad(Vec3(-d, y0, RCZ - d), Vec3(d, y0, RCZ - d), Vec3(d, y1, RCZ - d), Vec3(-d, y1, RCZ - d), 0, 0, 4, 2);
-    quad(Vec3(d, y0, RCZ + d), Vec3(-d, y0, RCZ + d), Vec3(-d, y1, RCZ + d), Vec3(d, y1, RCZ + d), 0, 0, 4, 2);
-    quad(Vec3(-d, y0, RCZ + d), Vec3(-d, y0, RCZ - d), Vec3(-d, y1, RCZ - d), Vec3(-d, y1, RCZ + d), 0, 0, 4, 2);
-    quad(Vec3(d, y0, RCZ - d), Vec3(d, y0, RCZ + d), Vec3(d, y1, RCZ + d), Vec3(d, y1, RCZ - d), 0, 0, 4, 2);
-    notex();
-    // Janelas (emissivas)
+void drawGymEnvironment() {
+    bindSceneTexture(TEX_CONCRETE);
+    applyMaterial(0.90f, 0.88f, 0.85f, 0.0f, 1.0f);
+    constexpr float WALL_DIST = 7.0f, WALL_BOTTOM = -1.0f, WALL_TOP = 5.5f;
+    drawTexturedQuad(Vec3(-WALL_DIST, WALL_BOTTOM, RING_CENTER_Z - WALL_DIST), Vec3( WALL_DIST, WALL_BOTTOM, RING_CENTER_Z - WALL_DIST), Vec3( WALL_DIST, WALL_TOP, RING_CENTER_Z - WALL_DIST), Vec3(-WALL_DIST, WALL_TOP, RING_CENTER_Z - WALL_DIST), 0, 0, 4, 2);
+    drawTexturedQuad(Vec3( WALL_DIST, WALL_BOTTOM, RING_CENTER_Z + WALL_DIST), Vec3(-WALL_DIST, WALL_BOTTOM, RING_CENTER_Z + WALL_DIST), Vec3(-WALL_DIST, WALL_TOP, RING_CENTER_Z + WALL_DIST), Vec3( WALL_DIST, WALL_TOP, RING_CENTER_Z + WALL_DIST), 0, 0, 4, 2);
+    drawTexturedQuad(Vec3(-WALL_DIST, WALL_BOTTOM, RING_CENTER_Z + WALL_DIST), Vec3(-WALL_DIST, WALL_BOTTOM, RING_CENTER_Z - WALL_DIST), Vec3(-WALL_DIST, WALL_TOP, RING_CENTER_Z - WALL_DIST), Vec3(-WALL_DIST, WALL_TOP, RING_CENTER_Z + WALL_DIST), 0, 0, 4, 2);
+    drawTexturedQuad(Vec3( WALL_DIST, WALL_BOTTOM, RING_CENTER_Z - WALL_DIST), Vec3( WALL_DIST, WALL_BOTTOM, RING_CENTER_Z + WALL_DIST), Vec3( WALL_DIST, WALL_TOP, RING_CENTER_Z + WALL_DIST), Vec3( WALL_DIST, WALL_TOP, RING_CENTER_Z - WALL_DIST), 0, 0, 4, 2);
+    unbindSceneTexture();
+
     for (int i = 0; i < 3; ++i) {
-        mat(0.6f, 0.75f, 0.9f, 0, 1, 0.5f, 0.6f, 0.75f);
-        float x = -4 + i * 4.0f;
-        quad(Vec3(x - 1, 2.5f, RCZ - d + 0.02f), Vec3(x + 1, 2.5f, RCZ - d + 0.02f), Vec3(x + 1, 4.2f, RCZ - d + 0.02f), Vec3(x - 1, 4.2f, RCZ - d + 0.02f), 0, 0, 1, 1);
+        applyMaterial(0.6f, 0.75f, 0.9f, 0.0f, 1.0f, 0.5f, 0.6f, 0.75f);
+        const float winX = -4.0f + i * 4.0f;
+        drawTexturedQuad(Vec3(winX - 1.0f, 2.5f, RING_CENTER_Z - WALL_DIST + 0.02f),
+                         Vec3(winX + 1.0f, 2.5f, RING_CENTER_Z - WALL_DIST + 0.02f),
+                         Vec3(winX + 1.0f, 4.2f, RING_CENTER_Z - WALL_DIST + 0.02f),
+                         Vec3(winX - 1.0f, 4.2f, RING_CENTER_Z - WALL_DIST + 0.02f), 0, 0, 1, 1);
     }
-    // Faixa na parede
-    tex(TEX_BANNER);
-    mat(1, 1, 1, 0, 1, 0.2f, 0.15f, 0.05f);
-    quad(Vec3(-d + 0.02f, 2.4f, RCZ + 2), Vec3(-d + 0.02f, 2.4f, RCZ - 2), Vec3(-d + 0.02f, 3.4f, RCZ - 2), Vec3(-d + 0.02f, 3.4f, RCZ + 2), 0, 0, 1, 1);
-    notex();
-    // Supino com barra e anilhas
-    mat(0.15f, 0.15f, 0.18f, 0.3f, 20);
-    glPushMatrix(); glTranslatef(4.6f, -0.6f, -3.5f); box(0.5f, 0.15f, 1.6f); glPopMatrix();
-    mat(0.4f, 0.4f, 0.42f, 0.8f, 80);
-    limb(Vec3(3.7f, -0.05f, -3.0f), Vec3(5.5f, -0.05f, -3.0f), 0.02f, 0.02f, 8);
-    mat(0.1f, 0.1f, 0.1f, 0.4f, 30);
-    for (int s = 0; s < 2; ++s) {
-        glPushMatrix(); glTranslatef(s ? 5.3f : 3.9f, -0.05f, -3.0f); glRotatef(90, 0, 1, 0);
-        gluCylinder(Q, 0.22f, 0.22f, 0.06f, 20, 1); gluDisk(Q, 0.02f, 0.22f, 20, 1); glPopMatrix();
+
+    bindSceneTexture(TEX_BANNER);
+    applyMaterial(1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.20f, 0.15f, 0.05f);
+    drawTexturedQuad(Vec3(-WALL_DIST + 0.02f, 2.4f, RING_CENTER_Z + 2.0f),
+                     Vec3(-WALL_DIST + 0.02f, 2.4f, RING_CENTER_Z - 2.0f),
+                     Vec3(-WALL_DIST + 0.02f, 3.4f, RING_CENTER_Z - 2.0f),
+                     Vec3(-WALL_DIST + 0.02f, 3.4f, RING_CENTER_Z + 2.0f), 0, 0, 1, 1);
+    unbindSceneTexture();
+
+    applyMaterial(0.15f, 0.15f, 0.18f, 0.3f, 20.0f);
+    glPushMatrix(); glTranslatef(4.6f, -0.6f, -3.5f); drawCenteredBox(0.5f, 0.15f, 1.6f); glPopMatrix();
+    applyMaterial(0.4f, 0.4f, 0.42f, 0.8f, 80.0f);
+    drawCylinderSegment(Vec3(3.7f, -0.05f, -3.0f), Vec3(5.5f, -0.05f, -3.0f), 0.02f, 0.02f, 8);
+    applyMaterial(0.1f, 0.1f, 0.1f, 0.4f, 30.0f);
+    for (int side = 0; side < 2; ++side) {
+        glPushMatrix();
+        glTranslatef(side ? 5.3f : 3.9f, -0.05f, -3.0f);
+        glRotatef(90.0f, 0.0f, 1.0f, 0.0f);
+        gluCylinder(quadricObj, 0.22f, 0.22f, 0.06f, 20, 1);
+        gluDisk(quadricObj, 0.02f, 0.22f, 20, 1);
+        glPopMatrix();
     }
-    // Saco decorativo
-    drawDecoBag();
+
+    drawDecorGymBag();
 }
 
 // ---------------------------------------------------------------------------
-// Sombras planares
+// Sombras planares, iluminacao e modo PS1
 // ---------------------------------------------------------------------------
-static void beginShadow(const GLfloat light[4], float alpha) {
-    GLfloat plane[4] = { 0, 1, 0, -0.004f };
-    GLfloat m[16];
-    shadowMatrix(m, plane, light);
+void beginPlanarShadowPass(const GLfloat lightHomog[4], float shadowAlpha) {
+    const GLfloat floorPlane[4] = { 0.0f, 1.0f, 0.0f, -0.004f };
+    GLfloat projMatrix[16];
+    buildPlanarShadowMatrix(projMatrix, floorPlane, lightHomog);
+
     glDisable(GL_LIGHTING);
-    notex();
+    unbindSceneTexture();
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_STENCIL_TEST);
-    glStencilFunc(GL_EQUAL, 1, 0xFF);          // so sobre o chao marcado
-    glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);     // cada pixel escurece uma unica vez
+    glStencilFunc(GL_EQUAL, 1, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
     glDepthMask(GL_FALSE);
-    glColor4f(0, 0, 0, alpha);
-    gShadow = true;
+    glColor4f(0.0f, 0.0f, 0.0f, shadowAlpha);
+
+    renderingShadowPass = true;
     glPushMatrix();
-    glMultMatrixf(m);
+    glMultMatrixf(projMatrix);
 }
-static void endShadow(bool lighting) {
+
+void endPlanarShadowPass(bool restoreLighting) {
     glPopMatrix();
-    gShadow = false;
+    renderingShadowPass = false;
     glDepthMask(GL_TRUE);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_BLEND);
-    if (lighting) glEnable(GL_LIGHTING);
+    if (restoreLighting) glEnable(GL_LIGHTING);
 }
 
-// ---------------------------------------------------------------------------
-// Luzes
-// ---------------------------------------------------------------------------
-static void setLight(GLenum L, const Vec3& pos, float w, float r, float g, float b, float spec) {
-    GLfloat p[4] = { pos.x, pos.y, pos.z, w };
-    GLfloat d[4] = { r, g, b, 1 }, s[4] = { spec, spec, spec, 1 }, a[4] = { 0, 0, 0, 1 };
-    glLightfv(L, GL_POSITION, p);
-    glLightfv(L, GL_DIFFUSE, d);
-    glLightfv(L, GL_SPECULAR, s);
-    glLightfv(L, GL_AMBIENT, a);
-    glEnable(L);
+void configureGlLight(GLenum lightId, const Vec3& pos, float w, float r, float g, float b, float specular) {
+    const GLfloat position[4] = { pos.x, pos.y, pos.z, w };
+    const GLfloat diffuse[4]  = { r, g, b, 1.0f };
+    const GLfloat specCol[4]  = { specular, specular, specular, 1.0f };
+    const GLfloat zeroAmb[4]  = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+    glLightfv(lightId, GL_POSITION, position);
+    glLightfv(lightId, GL_DIFFUSE, diffuse);
+    glLightfv(lightId, GL_SPECULAR, specCol);
+    glLightfv(lightId, GL_AMBIENT, zeroAmb);
+    glEnable(lightId);
 }
 
-static Vec3 setupLights(const Game& g, bool gym) {
+Vec3 configureSceneLights(const Game& gameRef, bool isGym) {
     glEnable(GL_LIGHTING);
     glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE);
-    Vec3 mainPos;
     for (int i = 0; i < 4; ++i) glDisable(GL_LIGHT0 + i);
-    GLfloat amb[4] = { gym ? 0.24f : 0.13f, gym ? 0.23f : 0.13f, gym ? 0.22f : 0.17f, 1 };
-    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
-    // LIGHT0: holofote principal sobre o ringue
-    mainPos = Vec3(0.3f, 6.5f, RCZ + 0.6f);
-    setLight(GL_LIGHT0, mainPos, 1, gym ? 0.85f : 1.05f, gym ? 0.8f : 1.0f, gym ? 0.65f : 0.9f, 1.0f);
-    GLfloat dir[3] = { -0.05f, -1, -0.1f };
-    glLightfv(GL_LIGHT0, GL_SPOT_DIRECTION, dir);
-    glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, gym ? 60.0f : 42.0f);
-    glLightf(GL_LIGHT0, GL_SPOT_EXPONENT, gym ? 2.0f : 5.0f);
+
+    const GLfloat globalAmbient[4] = { isGym ? 0.24f : 0.13f, isGym ? 0.23f : 0.13f, isGym ? 0.22f : 0.17f, 1.0f };
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, globalAmbient);
+
+    const Vec3 spotlightPos(0.3f, 6.5f, RING_CENTER_Z + 0.6f);
+    configureGlLight(GL_LIGHT0, spotlightPos, 1.0f, isGym ? 0.85f : 1.05f, isGym ? 0.80f : 1.0f, isGym ? 0.65f : 0.90f, 1.0f);
+    const GLfloat spotDir[3] = { -0.05f, -1.0f, -0.1f };
+    glLightfv(GL_LIGHT0, GL_SPOT_DIRECTION, spotDir);
+    glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, isGym ? 60.0f : 42.0f);
+    glLightf(GL_LIGHT0, GL_SPOT_EXPONENT, isGym ? 2.0f : 5.0f);
     glLightf(GL_LIGHT0, GL_CONSTANT_ATTENUATION, 1.0f);
     glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, 0.015f);
-    // LIGHT1: preenchimento direcional azulado
-    setLight(GL_LIGHT1, Vec3(-0.4f, 0.7f, 0.6f), 0, 0.30f, 0.28f, 0.32f, 0.1f);
-    glLightf(GL_LIGHT1, GL_SPOT_CUTOFF, 180);
-    // LIGHT2: contra-luz quente vinda do fundo (destaca a silhueta do adversario)
-    setLight(GL_LIGHT2, Vec3(0, 3.0f, -6.0f), 1, 0.35f, 0.25f, 0.15f, 0.4f);
-    glLightf(GL_LIGHT2, GL_SPOT_CUTOFF, 180);
+
+    configureGlLight(GL_LIGHT1, Vec3(-0.4f, 0.7f, 0.6f), 0.0f, 0.30f, 0.28f, 0.32f, 0.1f);
+    glLightf(GL_LIGHT1, GL_SPOT_CUTOFF, 180.0f);
+
+    configureGlLight(GL_LIGHT2, Vec3(0.0f, 3.0f, -6.0f), 1.0f, 0.35f, 0.25f, 0.15f, 0.4f);
+    glLightf(GL_LIGHT2, GL_SPOT_CUTOFF, 180.0f);
     glLightf(GL_LIGHT2, GL_QUADRATIC_ATTENUATION, 0.02f);
-    // LIGHT3: flash de camera na plateia
-    if (g.flashTimer > 0 && !gym) {
-        float k = g.flashTimer / 0.12f * 1.5f;
-        setLight(GL_LIGHT3, g.flashPos, 1, k, k, k, k);
-        glLightf(GL_LIGHT3, GL_SPOT_CUTOFF, 180);
+
+    if (gameRef.flashTimer > 0.0f && !isGym) {
+        const float intensity = (gameRef.flashTimer / 0.12f) * 1.5f;
+        configureGlLight(GL_LIGHT3, gameRef.flashPos, 1.0f, intensity, intensity, intensity, intensity);
+        glLightf(GL_LIGHT3, GL_SPOT_CUTOFF, 180.0f);
         glLightf(GL_LIGHT3, GL_QUADRATIC_ATTENUATION, 0.01f);
     }
-    return mainPos;
+    return spotlightPos;
 }
 
-// ---------------------------------------------------------------------------
-// MODO PS1: a cena e desenhada numa viewport pequena (240 linhas), copiada
-// para uma textura e ampliada para a janela com filtro GL_NEAREST.
-// ---------------------------------------------------------------------------
-static void presentLowRes(int vw, int vh, int winW, int winH) {
-    static GLuint id = 0;
-    static int tw = 0, th = 0;
-    int nw = 1, nh = 1;                      // OpenGL 1.1: textura potencia de 2
-    while (nw < vw) nw <<= 1;
-    while (nh < vh) nh <<= 1;
-    if (!id) glGenTextures(1, &id);
-    glBindTexture(GL_TEXTURE_2D, id);
-    if (nw != tw || nh != th) {
-        tw = nw; th = nh;
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, tw, th, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+void presentPs1LowResBuffer(int viewW, int viewH, int windowW, int windowH) {
+    static GLuint framebufferTexId = 0;
+    static int allocatedW = 0;
+    static int allocatedH = 0;
+
+    int pow2W = 1, pow2H = 1;
+    while (pow2W < viewW) pow2W <<= 1;
+    while (pow2H < viewH) pow2H <<= 1;
+
+    if (!framebufferTexId) glGenTextures(1, &framebufferTexId);
+    glBindTexture(GL_TEXTURE_2D, framebufferTexId);
+    if (pow2W != allocatedW || pow2H != allocatedH) {
+        allocatedW = pow2W;
+        allocatedH = pow2H;
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, allocatedW, allocatedH, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
     }
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, vw, vh);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, viewW, viewH);
 
-    glViewport(0, 0, winW, winH);
+    glViewport(0, 0, windowW, windowH);
     glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, 1, 0, 1, -1, 1);
-    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
     glDisable(GL_DEPTH_TEST); glDisable(GL_LIGHTING); glDisable(GL_FOG); glDisable(GL_BLEND);
     glEnable(GL_TEXTURE_2D);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
-    float u = vw / (float)tw, v = vh / (float)th;
+
+    const float maxU = viewW / static_cast<float>(allocatedW);
+    const float maxV = viewH / static_cast<float>(allocatedH);
     glBegin(GL_QUADS);
-    glTexCoord2f(0, 0); glVertex2f(0, 0);
-    glTexCoord2f(u, 0); glVertex2f(1, 0);
-    glTexCoord2f(u, v); glVertex2f(1, 1);
-    glTexCoord2f(0, v); glVertex2f(0, 1);
+    glTexCoord2f(0.0f, 0.0f); glVertex2f(0.0f, 0.0f);
+    glTexCoord2f(maxU, 0.0f); glVertex2f(1.0f, 0.0f);
+    glTexCoord2f(maxU, maxV); glVertex2f(1.0f, 1.0f);
+    glTexCoord2f(0.0f, maxV); glVertex2f(0.0f, 1.0f);
     glEnd();
+
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
     glDisable(GL_TEXTURE_2D);
     glEnable(GL_DEPTH_TEST);
 }
 
-// ---------------------------------------------------------------------------
-// RENDER PRINCIPAL
-// ---------------------------------------------------------------------------
-void render(const Game& g) {
-    gTime = g.gameTime;
-    gPs1 = g.ps1;
-    static bool lastPs1 = false;
-    if (gPs1 != lastPs1) { Textures::setNearest(gPs1); lastPs1 = gPs1; }
-    int vw = g.winW, vh = g.winH;
-    if (gPs1) {
-        vh = std::min(g.winH, 240);
-        vw = std::max(1, (int)std::lround(vh * g.winW / (double)g.winH));
-    }
-    gScaleX = g.winW / (float)vw;
-    gScaleY = g.winH / (float)vh;
-    bool gym = (g.state == GS_TRAIN || g.state == GS_TRAIN_RESULT);
-    bool firstPerson = (g.state == GS_FIGHT || g.state == GS_TRAIN);
+void renderSweatParticles(const std::vector<Particle>& particles) {
+    if (particles.empty()) return;
 
-    float sky[3] = { 0.03f, 0.03f, 0.05f };
-    if (gym) { sky[0] = 0.08f; sky[1] = 0.08f; sky[2] = 0.09f; }
-    glClearColor(sky[0], sky[1], sky[2], 1);
+    glDisable(GL_LIGHTING);
+    unbindSceneTexture();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glPointSize(4.0f);
+
+    glBegin(GL_POINTS);
+    for (const Particle& particle : particles) {
+        const float alpha = clampf(particle.life / particle.maxLife, 0.0f, 1.0f) * 0.8f;
+        glColor4f(particle.r, particle.g, particle.b, alpha);
+        glVertex3f(particle.p.x, particle.p.y, particle.p.z);
+    }
+    glEnd();
+    glDisable(GL_BLEND);
+}
+
+} // namespace
+
+// ============================================================================
+//  Interface publica de Scene
+// ============================================================================
+void init() {
+    quadricObj = gluNewQuadric();
+    gluQuadricNormals(quadricObj, GLU_SMOOTH);
+    gluQuadricTexture(quadricObj, GL_TRUE);
+}
+
+bool project(const Vec3& worldPos, float& outScreenX, float& outScreenY) {
+    GLdouble winX, winY, winZ;
+    if (gluProject(worldPos.x, worldPos.y, worldPos.z,
+                   modelviewMatrix, projectionMatrix, viewportRect,
+                   &winX, &winY, &winZ) != GL_TRUE) {
+        return false;
+    }
+    outScreenX = static_cast<float>(winX) * viewportToWindowScaleX;
+    outScreenY = static_cast<float>(winY) * viewportToWindowScaleY;
+    return winZ > 0.0 && winZ < 1.0;
+}
+
+void render(const Game& gameRef) {
+    sceneTime = gameRef.gameTime;
+    ps1ModeActive = gameRef.ps1;
+
+    static bool previousPs1State = false;
+    if (ps1ModeActive != previousPs1State) {
+        Textures::setNearest(ps1ModeActive);
+        previousPs1State = ps1ModeActive;
+    }
+
+    int viewW = gameRef.winW;
+    int viewH = gameRef.winH;
+    if (ps1ModeActive) {
+        viewH = std::min(gameRef.winH, 240);
+        viewW = std::max(1, static_cast<int>(std::lround(viewH * gameRef.winW / static_cast<double>(gameRef.winH))));
+    }
+    viewportToWindowScaleX = gameRef.winW / static_cast<float>(viewW);
+    viewportToWindowScaleY = gameRef.winH / static_cast<float>(viewH);
+
+    const bool isGym = (gameRef.state == GS_TRAIN || gameRef.state == GS_TRAIN_RESULT);
+    const bool isFirstPerson = (gameRef.state == GS_FIGHT || gameRef.state == GS_TRAIN);
+
+    const RgbColor skyColor = isGym ? RgbColor{ 0.08f, 0.08f, 0.09f } : RgbColor{ 0.03f, 0.03f, 0.05f };
+    glClearColor(skyColor.r, skyColor.g, skyColor.b, 1.0f);
     glClearStencil(0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 
-    glViewport(0, 0, vw, vh);
+    glViewport(0, 0, viewW, viewH);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    gluPerspective(g.cam.fov, g.winW / (double)std::max(1, g.winH), firstPerson ? 0.03 : 0.1, 150.0);
+    gluPerspective(gameRef.cam.fov, gameRef.winW / static_cast<double>(std::max(1, gameRef.winH)),
+                   isFirstPerson ? 0.03 : 0.1, 150.0);
+
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
-    gluLookAt(g.cam.eye.x, g.cam.eye.y, g.cam.eye.z, g.cam.target.x, g.cam.target.y, g.cam.target.z,
-              g.cam.up.x, g.cam.up.y, g.cam.up.z);
-    glGetDoublev(GL_MODELVIEW_MATRIX, MV);
-    glGetDoublev(GL_PROJECTION_MATRIX, PJ);
-    glGetIntegerv(GL_VIEWPORT, VP);
+    gluLookAt(gameRef.cam.eye.x, gameRef.cam.eye.y, gameRef.cam.eye.z,
+              gameRef.cam.target.x, gameRef.cam.target.y, gameRef.cam.target.z,
+              gameRef.cam.up.x, gameRef.cam.up.y, gameRef.cam.up.z);
+
+    glGetDoublev(GL_MODELVIEW_MATRIX, modelviewMatrix);
+    glGetDoublev(GL_PROJECTION_MATRIX, projectionMatrix);
+    glGetIntegerv(GL_VIEWPORT, viewportRect);
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glEnable(GL_NORMALIZE);
-    glShadeModel(g.smooth && !gPs1 ? GL_SMOOTH : GL_FLAT);
-    glPolygonMode(GL_FRONT_AND_BACK, g.wire ? GL_LINE : GL_FILL);
+    glShadeModel((gameRef.smooth && !ps1ModeActive) ? GL_SMOOTH : GL_FLAT);
+    glPolygonMode(GL_FRONT_AND_BACK, gameRef.wire ? GL_LINE : GL_FILL);
     glCullFace(GL_BACK);
     glDisable(GL_CULL_FACE);
 
-    // Neblina (atmosfera da arena e da academia)
-    if (g.fog) {
+    if (gameRef.fog) {
         glEnable(GL_FOG);
-        GLfloat fc[4] = { sky[0], sky[1], sky[2], 1 };
-        glFogfv(GL_FOG_COLOR, fc);
+        const GLfloat fogColor[4] = { skyColor.r, skyColor.g, skyColor.b, 1.0f };
+        glFogfv(GL_FOG_COLOR, fogColor);
         glFogi(GL_FOG_MODE, GL_EXP2);
-        glFogf(GL_FOG_DENSITY, gym ? 0.03f : 0.045f);
-    } else glDisable(GL_FOG);
-
-    Vec3 mainLight = setupLights(g, gym);
-    if (!g.lighting) glDisable(GL_LIGHTING);
-
-    // ---------------- Cenario ----------------
-    tex(gym ? TEX_WOOD : TEX_CONCRETE);
-    mat(gym ? 0.9f : 0.6f, gym ? 0.9f : 0.6f, gym ? 0.9f : 0.65f, 0.05f, 4);
-    gridFloor(-20, -20.6f, 20, 19.4f, -1.0f, 30, 0, 0, 12, 12);
-    notex();
-    drawRing(true);
-    if (gym) drawGymProps();
-    else {
-        int d = 0, t = 0;
-        drawCrowd(g, d, t);
-        const_cast<Game&>(g).crowdDrawn = d;   // estatistica para o HUD de depuracao
-        const_cast<Game&>(g).crowdTotal = t;
-    }
-    drawTruss(g, gym);
-
-    // ---------------- Sombras ----------------
-    bool showOpp = g.state != GS_TRAIN_RESULT;
-    bool showPlayer = firstPerson;
-    if (g.shadows) {
-        GLfloat L[4] = { mainLight.x, mainLight.y, mainLight.z, 1 };
-        beginShadow(L, 0.5f);
-        if (showOpp) drawFighter(g.opp, g.oppLook(), DRAW_FULL, g.litMittHand());
-        if (showPlayer) drawFighter(g.player, Game::playerLook(), DRAW_FULL);
-        endShadow(g.lighting);
+        glFogf(GL_FOG_DENSITY, isGym ? 0.03f : 0.045f);
+    } else {
+        glDisable(GL_FOG);
     }
 
-    // ---------------- Personagens ----------------
+    const Vec3 spotlightPos = configureSceneLights(gameRef, isGym);
+    if (!gameRef.lighting) glDisable(GL_LIGHTING);
+
+    // Piso externo, ringue e ambiente
+    bindSceneTexture(isGym ? TEX_WOOD : TEX_CONCRETE);
+    applyMaterial(isGym ? 0.9f : 0.6f, isGym ? 0.9f : 0.6f, isGym ? 0.9f : 0.65f, 0.05f, 4.0f);
+    drawSubdividedFloor(-20.0f, -20.6f, 20.0f, 19.4f, -1.0f, 30, 0.0f, 0.0f, 12.0f, 12.0f);
+    unbindSceneTexture();
+
+    drawBoxingRing(true);
+    if (isGym) {
+        drawGymEnvironment();
+    } else {
+        int drawnSections = 0, totalSections = 0;
+        drawArenaCrowd(gameRef, drawnSections, totalSections);
+        const_cast<Game&>(gameRef).crowdDrawn = drawnSections;
+        const_cast<Game&>(gameRef).crowdTotal = totalSections;
+    }
+    drawOverheadLightTruss(isGym);
+
+    // Sombras planares projetadas na lona
+    const bool showOpponent = (gameRef.state != GS_TRAIN_RESULT);
+    const bool showPlayer = isFirstPerson;
+    if (gameRef.shadows) {
+        const GLfloat lightHomog[4] = { spotlightPos.x, spotlightPos.y, spotlightPos.z, 1.0f };
+        beginPlanarShadowPass(lightHomog, 0.5f);
+        if (showOpponent) drawFighter(gameRef.opp, gameRef.oppLook(), DRAW_FULL_BODY, gameRef.litMittHand());
+        if (showPlayer)   drawFighter(gameRef.player, Game::playerLook(), DRAW_FULL_BODY);
+        endPlanarShadowPass(gameRef.lighting);
+    }
+
+    // Lutadores e efeitos
     glEnable(GL_CULL_FACE);
-    if (showOpp) drawFighter(g.opp, g.oppLook(), DRAW_FULL, g.litMittHand());
+    if (showOpponent) drawFighter(gameRef.opp, gameRef.oppLook(), DRAW_FULL_BODY, gameRef.litMittHand());
     glDisable(GL_CULL_FACE);
-    if (showPlayer) {
-        // Primeira pessoa: so os bracos e luvas do jogador
-        drawFighter(g.player, Game::playerLook(), DRAW_ARMS);
-    }
-    if (g.cones && g.lighting) drawLightCones(gym);
 
-    // ---------------- Particulas (suor) ----------------
-    if (!g.particles.empty()) {
-        glDisable(GL_LIGHTING); notex();
-        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glPointSize(4.0f);
-        glBegin(GL_POINTS);
-        for (const Particle& p : g.particles) {
-            glColor4f(p.r, p.g, p.b, clampf(p.life / p.maxLife, 0, 1) * 0.8f);
-            glVertex3f(p.p.x, p.p.y, p.p.z);
-        }
-        glEnd();
-        glDisable(GL_BLEND);
+    if (showPlayer) {
+        drawFighter(gameRef.player, Game::playerLook(), DRAW_FIRST_PERSON_ARMS);
     }
+    if (gameRef.cones && gameRef.lighting) drawVolumetricLightCones(isGym);
+
+    renderSweatParticles(gameRef.particles);
 
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     glDisable(GL_FOG);
     glDisable(GL_LIGHTING);
     glDisable(GL_CULL_FACE);
-    if (gPs1) presentLowRes(vw, vh, g.winW, g.winH);
+    if (ps1ModeActive) presentPs1LowResBuffer(viewW, viewH, gameRef.winW, gameRef.winH);
 }
 
 } // namespace Scene

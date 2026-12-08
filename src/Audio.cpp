@@ -1,10 +1,10 @@
 // ============================================================================
-//  Audio.cpp - Sintese dos efeitos + reproducao com miniaudio
+//  Audio.cpp - Sintese procedural de efeitos sonoros e mixer via miniaudio
 // ============================================================================
 #include "Audio.h"
 #include "Common.h"
-#include <vector>
 #include <cstdio>
+#include <vector>
 
 #ifndef NO_AUDIO
 #define MINIAUDIO_IMPLEMENTATION
@@ -15,257 +15,403 @@
 
 namespace Audio {
 
-static bool ok = false;
-static bool muted = false;
-static float crowdLevel = 0.06f;
-static float vol[NUM_VOL] = { 1.0f, 1.0f, 1.0f };   // geral, efeitos, torcida
-static bool isCrowd(SoundId id) { return id == SND_CHEER || id == SND_CROWD_LOOP; }
-static float sampleRate = 44100.0f;
-static std::vector<float> buffers[NUM_SND];
+namespace {
 
-struct Delayed { SoundId id; float t, vol, pitch; };
-static std::vector<Delayed> delayed;
+bool engineInitialized = false;
+bool audioMuted = false;
+float ambientCrowdLevel = 0.06f;
+float channelVolumes[NUM_VOL] = { 1.0f, 1.0f, 1.0f }; // geral, efeitos, torcida
+float deviceSampleRate = 44100.0f;
+std::vector<float> soundBuffers[NUM_SND];
+
+struct ScheduledSound {
+    SoundId id;
+    float remainingDelay;
+    float volume;
+    float pitch;
+};
+std::vector<ScheduledSound> scheduledSounds;
+
+bool isCrowdChannelSound(SoundId id) {
+    return id == SND_CHEER || id == SND_CROWD_LOOP;
+}
+
+float whiteNoiseSample() {
+    return randf(-1.0f, 1.0f);
+}
+
+void normalizePeakAmplitude(std::vector<float>& samples, float targetPeak) {
+    float maxAbs = 1e-6f;
+    for (float sample : samples) {
+        maxAbs = std::max(maxAbs, std::fabs(sample));
+    }
+    const float scale = targetPeak / maxAbs;
+    for (float& sample : samples) {
+        sample *= scale;
+    }
+}
+
+void crossfadeSeamlessLoop(std::vector<float>& samples, size_t fadeSamples) {
+    const size_t total = samples.size();
+    if (fadeSamples == 0 || total <= fadeSamples) return;
+
+    for (size_t i = 0; i < fadeSamples; ++i) {
+        const float blend = i / static_cast<float>(fadeSamples);
+        samples[i] = samples[i] * blend + samples[total - fadeSamples + i] * (1.0f - blend);
+    }
+    samples.resize(total - fadeSamples);
+}
 
 // ---------------------------------------------------------------------------
-// SINTESE
+// Utilitarios de sintese procedural
 // ---------------------------------------------------------------------------
-struct Synth {
-    std::vector<float> s;
-    float sr;
-    Synth(float seconds, float rate) : s((size_t)(seconds * rate), 0.0f), sr(rate) {}
-    float t(size_t i) const { return i / sr; }
-    void normalize(float peak) {
-        float m = 1e-6f;
-        for (float v : s) m = std::max(m, std::fabs(v));
-        for (float& v : s) v = v / m * peak;
+struct SynthBuffer {
+    std::vector<float> samples;
+    float rate;
+
+    SynthBuffer(float durationSec, float sampleRate)
+        : samples(static_cast<size_t>(durationSec * sampleRate), 0.0f), rate(sampleRate) {}
+
+    float timeAt(size_t sampleIndex) const { return sampleIndex / rate; }
+    void normalize(float targetPeak) { normalizePeakAmplitude(samples, targetPeak); }
+};
+
+void addFrequencySweepThump(SynthBuffer& buf, float startFreq, float endFreq, float decayRate, float amplitude, float startTime = 0.0f) {
+    float phase = 0.0f;
+    const size_t firstSample = static_cast<size_t>(startTime * buf.rate);
+    for (size_t i = firstSample; i < buf.samples.size(); ++i) {
+        const float elapsed = buf.timeAt(i) - startTime;
+        const float freq = endFreq + (startFreq - endFreq) * std::exp(-elapsed * 25.0f);
+        phase += 2.0f * PI * freq / buf.rate;
+        buf.samples[i] += std::sin(phase) * std::exp(-elapsed * decayRate) * amplitude;
+    }
+}
+
+void addFilteredNoiseBurst(SynthBuffer& buf, float lowpassCoeff, float decayRate, float amplitude,
+                           float startTime = 0.0f, bool useHighpass = false) {
+    float lowpassState = 0.0f;
+    const size_t firstSample = static_cast<size_t>(startTime * buf.rate);
+    for (size_t i = firstSample; i < buf.samples.size(); ++i) {
+        const float elapsed = buf.timeAt(i) - startTime;
+        const float raw = whiteNoiseSample();
+        lowpassState += lowpassCoeff * (raw - lowpassState);
+        const float filtered = useHighpass ? (raw - lowpassState) : lowpassState;
+        buf.samples[i] += filtered * std::exp(-elapsed * decayRate) * amplitude;
+    }
+}
+
+void addDampedSineTone(SynthBuffer& buf, float freq, float decayRate, float amplitude, float startTime = 0.0f) {
+    const size_t firstSample = static_cast<size_t>(startTime * buf.rate);
+    for (size_t i = firstSample; i < buf.samples.size(); ++i) {
+        const float elapsed = buf.timeAt(i) - startTime;
+        buf.samples[i] += std::sin(2.0f * PI * freq * elapsed) * std::exp(-elapsed * decayRate) * amplitude;
+    }
+}
+
+struct BiquadBandPass {
+    float b0, b2, a1, a2;
+    float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
+
+    BiquadBandPass(float centerFreq, float qFactor, float sampleRate) {
+        const float omega = 2.0f * PI * centerFreq / sampleRate;
+        const float alpha = std::sin(omega) / (2.0f * qFactor);
+        const float a0 = 1.0f + alpha;
+        b0 =  alpha / a0;
+        b2 = -alpha / a0;
+        a1 = -2.0f * std::cos(omega) / a0;
+        a2 = (1.0f - alpha) / a0;
+    }
+
+    float process(float input) {
+        const float output = b0 * input + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = input;
+        y2 = y1; y1 = output;
+        return output;
     }
 };
 
-static float noise() { return randf(-1, 1); }
+void addCrowdVoice(SynthBuffer& buf, float fundamentalFreq, float formant1Freq, float formant2Freq,
+                   float startTime, float duration, float amplitude, bool isShout) {
+    BiquadBandPass formant1(formant1Freq, 5.0f, buf.rate);
+    BiquadBandPass formant2(formant2Freq, 7.0f, buf.rate);
+    const float envSmoothing = 1.0f - std::exp(-1.0f / (0.03f * buf.rate));
 
-// Batida grave com queda de frequencia (som de impacto)
-static void addThump(Synth& sy, float f0, float f1, float decay, float amp, float start = 0) {
-    float phase = 0;
-    for (size_t i = (size_t)(start * sy.sr); i < sy.s.size(); ++i) {
-        float tt = sy.t(i) - start;
-        float f = f1 + (f0 - f1) * std::exp(-tt * 25.0f);
-        phase += 2 * PI * f / sy.sr;
-        sy.s[i] += std::sin(phase) * std::exp(-tt * decay) * amp;
-    }
-}
-// Ruido filtrado (passa-baixa de 1 polo) com envelope exponencial
-static void addNoise(Synth& sy, float lp, float decay, float amp, float start = 0, bool highpass = false) {
-    float y = 0;
-    for (size_t i = (size_t)(start * sy.sr); i < sy.s.size(); ++i) {
-        float tt = sy.t(i) - start;
-        float x = noise();
-        y += lp * (x - y);
-        float v = highpass ? (x - y) : y;
-        sy.s[i] += v * std::exp(-tt * decay) * amp;
-    }
-}
-static void addTone(Synth& sy, float f, float decay, float amp, float start = 0) {
-    for (size_t i = (size_t)(start * sy.sr); i < sy.s.size(); ++i) {
-        float tt = sy.t(i) - start;
-        sy.s[i] += std::sin(2 * PI * f * tt) * std::exp(-tt * decay) * amp;
-    }
-}
+    float phase = randf(0.0f, 1.0f);
+    float envelope = 0.0f;
+    float targetEnv = 0.0f;
+    float nextSyllableTime = startTime + randf(0.0f, 0.3f);
+    float pitchMult = 1.0f;
+    const float vibratoPhase = randf(0.0f, 2.0f * PI);
 
-// Passa-faixa de 2 polos (biquad RBJ): usado como formante de vogal
-struct BandPass {
-    float b0, b2, a1, a2, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-    BandPass(float f, float q, float sr) {
-        float w = 2 * PI * f / sr, al = std::sin(w) / (2 * q), a0 = 1 + al;
-        b0 = al / a0; b2 = -al / a0; a1 = -2 * std::cos(w) / a0; a2 = (1 - al) / a0;
-    }
-    float run(float x) {
-        float y = b0 * x + b2 * x2 - a1 * y1 - a2 * y2;
-        x2 = x1; x1 = x; y2 = y1; y1 = y;
-        return y;
-    }
-};
-
-// Uma pessoa da plateia: pulso vocal (dente de serra) + sopro passando por
-// dois formantes de vogal. Falando: silabas curtas com pausas. Gritando:
-// vogal sustentada que sobe de tom, com vibrato.
-static void addVoice(Synth& sy, float f0, float f1, float f2, float start, float dur, float amp, bool shout) {
-    BandPass F1(f1, 5, sy.sr), F2(f2, 7, sy.sr);
-    const float smooth = 1 - std::exp(-1.0f / (0.03f * sy.sr));
-    float phase = randf(0, 1), env = 0, target = 0, nextSyl = start + randf(0, 0.3f), pitch = 1;
-    float vib = randf(0, 2 * PI);
-    size_t i0 = (size_t)(start * sy.sr), i1 = std::min(sy.s.size(), (size_t)((start + dur) * sy.sr));
-    for (size_t i = i0; i < i1; ++i) {
-        float tt = sy.t(i), local = tt - start;
-        if (shout) {
-            target = clampf(local / 0.15f, 0, 1) * clampf((dur - local) / 0.8f, 0, 1);
-            pitch = 1 + 0.18f * clampf(local / 0.5f, 0, 1) + 0.035f * std::sin(2 * PI * 5.5f * local + vib);
-        } else if (tt >= nextSyl) {
-            target = chance(0.65f) ? randf(0.35f, 1.0f) : 0.0f;
-            nextSyl = tt + randf(0.12f, 0.35f);
-            pitch = randf(0.9f, 1.12f);
+    const size_t startIdx = static_cast<size_t>(startTime * buf.rate);
+    const size_t endIdx = std::min(buf.samples.size(), static_cast<size_t>((startTime + duration) * buf.rate));
+    for (size_t i = startIdx; i < endIdx; ++i) {
+        const float absTime = buf.timeAt(i);
+        const float localTime = absTime - startTime;
+        if (isShout) {
+            targetEnv = clampf(localTime / 0.15f, 0.0f, 1.0f) * clampf((duration - localTime) / 0.8f, 0.0f, 1.0f);
+            pitchMult = 1.0f + 0.18f * clampf(localTime / 0.5f, 0.0f, 1.0f) +
+                        0.035f * std::sin(2.0f * PI * 5.5f * localTime + vibratoPhase);
+        } else if (absTime >= nextSyllableTime) {
+            targetEnv = chance(0.65f) ? randf(0.35f, 1.0f) : 0.0f;
+            nextSyllableTime = absTime + randf(0.12f, 0.35f);
+            pitchMult = randf(0.90f, 1.12f);
         }
-        env += (target - env) * smooth;
-        phase += f0 * pitch / sy.sr;
-        if (phase >= 1) phase -= 1;
-        float src = (2 * phase - 1) * 0.75f + noise() * 0.25f;
-        sy.s[i] += (F1.run(src) + 0.5f * F2.run(src)) * env * amp;
+
+        envelope += (targetEnv - envelope) * envSmoothing;
+        phase += fundamentalFreq * pitchMult / buf.rate;
+        if (phase >= 1.0f) phase -= 1.0f;
+
+        const float glottalSource = (2.0f * phase - 1.0f) * 0.75f + whiteNoiseSample() * 0.25f;
+        buf.samples[i] += (formant1.process(glottalSource) + 0.5f * formant2.process(glottalSource)) * envelope * amplitude;
     }
 }
 
-// Palmas: estalos curtos de ruido na faixa de 1-3 kHz
-static void addClaps(Synth& sy, float start, float dur, float perSecond, float amp, bool fadeOut) {
-    int n = (int)(dur * perSecond);
-    for (int k = 0; k < n; ++k) {
-        float t0 = start + randf(0, dur);
-        BandPass bp(randf(1100, 2600), 1.4f, sy.sr);
-        float a = amp * randf(0.4f, 1.0f) * (fadeOut ? clampf((start + dur - t0) / (dur * 0.6f), 0, 1) : 1.0f);
-        size_t i0 = (size_t)(t0 * sy.sr), i1 = std::min(sy.s.size(), i0 + (size_t)(0.03f * sy.sr));
-        for (size_t i = i0; i < i1; ++i) sy.s[i] += bp.run(noise()) * std::exp(-(sy.t(i) - t0) * 220) * a;
+void addCrowdClaps(SynthBuffer& buf, float startTime, float duration, float clapsPerSec, float amplitude, bool fadeOut) {
+    const int clapCount = static_cast<int>(duration * clapsPerSec);
+    for (int k = 0; k < clapCount; ++k) {
+        const float clapStart = startTime + randf(0.0f, duration);
+        BiquadBandPass filter(randf(1100.0f, 2600.0f), 1.4f, buf.rate);
+        const float fadeFactor = fadeOut ? clampf((startTime + duration - clapStart) / (duration * 0.6f), 0.0f, 1.0f) : 1.0f;
+        const float clapAmp = amplitude * randf(0.4f, 1.0f) * fadeFactor;
+
+        const size_t startIdx = static_cast<size_t>(clapStart * buf.rate);
+        const size_t endIdx = std::min(buf.samples.size(), startIdx + static_cast<size_t>(0.03f * buf.rate));
+        for (size_t i = startIdx; i < endIdx; ++i) {
+            buf.samples[i] += filter.process(whiteNoiseSample()) * std::exp(-(buf.timeAt(i) - clapStart) * 220.0f) * clapAmp;
+        }
     }
 }
 
-static std::vector<float> synth(SoundId id, float sr) {
+std::vector<float> synthesizeSoundEffect(SoundId id, float sampleRate) {
     switch (id) {
-    case SND_PUNCH_HEAD: { Synth s(0.28f, sr); addThump(s, 140, 48, 16, 1.0f); addNoise(s, 0.18f, 55, 0.9f); addNoise(s, 0.5f, 140, 0.5f, 0, true); s.normalize(0.95f); return s.s; }
-    case SND_PUNCH_BODY: { Synth s(0.32f, sr); addThump(s, 90, 34, 11, 1.0f); addNoise(s, 0.07f, 28, 1.0f); s.normalize(0.95f); return s.s; }
-    case SND_BLOCK:      { Synth s(0.18f, sr); addThump(s, 220, 120, 35, 0.6f); addNoise(s, 0.3f, 50, 0.8f); s.normalize(0.7f); return s.s; }
-    case SND_PARRY:      { Synth s(0.45f, sr); addTone(s, 1180, 11, 0.4f); addTone(s, 1790, 14, 0.3f); addThump(s, 220, 120, 35, 0.6f); addNoise(s, 0.3f, 60, 0.6f); s.normalize(0.8f); return s.s; }
-    case SND_WHOOSH: {
-        Synth s(0.22f, sr); float y = 0;
-        for (size_t i = 0; i < s.s.size(); ++i) {
-            float u = s.t(i) / 0.22f;
-            float lp = 0.03f + 0.25f * std::sin(PI * u);
-            y += lp * (noise() - y);
-            float env = std::pow(std::sin(PI * u), 2.0f);
-            s.s[i] = y * env;
+        case SND_PUNCH_HEAD: {
+            SynthBuffer buf(0.28f, sampleRate);
+            addFrequencySweepThump(buf, 140, 48, 16, 1.0f);
+            addFilteredNoiseBurst(buf, 0.18f, 55, 0.9f);
+            addFilteredNoiseBurst(buf, 0.50f, 140, 0.5f, 0.0f, true);
+            buf.normalize(0.95f);
+            return buf.samples;
         }
-        s.normalize(0.45f); return s.s;
-    }
-    case SND_BELL: {
-        Synth s(2.2f, sr);
-        const float base = 640, ratio[4] = { 1.0f, 2.76f, 5.40f, 8.93f }, amp[4] = { 1.0f, 0.6f, 0.35f, 0.2f };
-        for (int k = 0; k < 4; ++k) addTone(s, base * ratio[k], 1.3f + k * 0.9f, amp[k]);
-        addNoise(s, 0.6f, 80, 0.4f, 0, true);
-        s.normalize(0.85f); return s.s;
-    }
-    case SND_CHEER: {   // "ÔÔÔ!" da plateia + aplausos
-        const float len = 2.6f; Synth s(len, sr);
-        for (int v = 0; v < 34; ++v) {
-            float st = randf(0, 0.35f);
-            addVoice(s, randf(150, 330), randf(450, 800), randf(900, 1400), st, len - st, randf(0.6f, 1.0f), true);
+        case SND_PUNCH_BODY: {
+            SynthBuffer buf(0.32f, sampleRate);
+            addFrequencySweepThump(buf, 90, 34, 11, 1.0f);
+            addFilteredNoiseBurst(buf, 0.07f, 28, 1.0f);
+            buf.normalize(0.95f);
+            return buf.samples;
         }
-        addClaps(s, 0.1f, 2.4f, 28, 0.5f, true);
-        s.normalize(0.6f); return s.s;
-    }
-    case SND_CROWD_LOOP: {   // murmurio: varias conversas ao mesmo tempo
-        const float len = 8.0f; Synth s(len, sr);
-        for (int v = 0; v < 28; ++v)
-            addVoice(s, randf(95, 230), randf(350, 750), randf(1000, 2200), 0, len, randf(0.5f, 1.0f), false);
-        float y = 0;
-        for (size_t i = 0; i < s.s.size(); ++i) { y += 0.01f * (noise() - y); s.s[i] += y * 0.6f; }   // rumor grave do ginasio
-        addClaps(s, 0, len, 1.5f, 0.25f, false);
-        // costura do loop: cruza o final com o inicio
-        size_t fade = (size_t)(0.5f * sr), n = s.s.size();
-        for (size_t i = 0; i < fade; ++i) {
-            float a = i / (float)fade;
-            s.s[i] = s.s[i] * a + s.s[n - fade + i] * (1 - a);
+        case SND_BLOCK: {
+            SynthBuffer buf(0.18f, sampleRate);
+            addFrequencySweepThump(buf, 220, 120, 35, 0.6f);
+            addFilteredNoiseBurst(buf, 0.30f, 50, 0.8f);
+            buf.normalize(0.70f);
+            return buf.samples;
         }
-        s.s.resize(n - fade);
-        s.normalize(0.5f); return s.s;
-    }
-    case SND_KO:    { Synth s(1.6f, sr); addThump(s, 120, 38, 3.5f, 1.0f); addNoise(s, 0.05f, 4, 0.7f); s.normalize(0.95f); return s.s; }
-    case SND_UI:    {
-        Synth s(0.07f, sr);
-        for (size_t i = 0; i < s.s.size(); ++i) { float tt = s.t(i); s.s[i] = (std::fmod(tt * 880, 1.0f) < 0.5f ? 0.3f : -0.3f) * std::exp(-tt * 40); }
-        return s.s;
-    }
-    case SND_COUNT: { Synth s(0.14f, sr); addTone(s, 420, 38, 0.8f); addNoise(s, 0.5f, 200, 0.4f); s.normalize(0.7f); return s.s; }
-    case SND_BAG: {
-        Synth s(0.45f, sr); addThump(s, 95, 40, 10, 1.0f); addNoise(s, 0.08f, 25, 0.9f);
-        for (int k = 0; k < 5; ++k) addTone(s, randf(2800, 5200), 14, 0.06f, 0.03f + k * 0.015f);  // corrente
-        s.normalize(0.9f); return s.s;
-    }
-    case SND_MITT:  { Synth s(0.14f, sr); addNoise(s, 0.6f, 90, 1.0f, 0, true); addThump(s, 320, 180, 45, 0.7f); s.normalize(0.85f); return s.s; }
-    case SND_HEART: { Synth s(0.55f, sr); addThump(s, 70, 45, 18, 1.0f); addThump(s, 65, 42, 20, 0.7f, 0.18f); s.normalize(0.8f); return s.s; }
-    case SND_STEP:  { Synth s(0.09f, sr); addThump(s, 110, 70, 40, 0.8f); addNoise(s, 0.2f, 70, 0.4f); s.normalize(0.5f); return s.s; }
-    default: return std::vector<float>(10, 0.0f);
+        case SND_PARRY: {
+            SynthBuffer buf(0.45f, sampleRate);
+            addDampedSineTone(buf, 1180, 11, 0.4f);
+            addDampedSineTone(buf, 1790, 14, 0.3f);
+            addFrequencySweepThump(buf, 220, 120, 35, 0.6f);
+            addFilteredNoiseBurst(buf, 0.30f, 60, 0.6f);
+            buf.normalize(0.80f);
+            return buf.samples;
+        }
+        case SND_WHOOSH: {
+            SynthBuffer buf(0.22f, sampleRate);
+            float filterState = 0.0f;
+            for (size_t i = 0; i < buf.samples.size(); ++i) {
+                const float normT = buf.timeAt(i) / 0.22f;
+                const float cutoff = 0.03f + 0.25f * std::sin(PI * normT);
+                filterState += cutoff * (whiteNoiseSample() - filterState);
+                const float env = std::sin(PI * normT);
+                buf.samples[i] = filterState * (env * env);
+            }
+            buf.normalize(0.45f);
+            return buf.samples;
+        }
+        case SND_BELL: {
+            SynthBuffer buf(2.2f, sampleRate);
+            constexpr float BASE_FREQ = 640.0f;
+            static constexpr float HARMONICS[4] = { 1.0f, 2.76f, 5.40f, 8.93f };
+            static constexpr float AMPS[4]      = { 1.0f, 0.60f, 0.35f, 0.20f };
+            for (int k = 0; k < 4; ++k) addDampedSineTone(buf, BASE_FREQ * HARMONICS[k], 1.3f + k * 0.9f, AMPS[k]);
+            addFilteredNoiseBurst(buf, 0.60f, 80, 0.4f, 0.0f, true);
+            buf.normalize(0.85f);
+            return buf.samples;
+        }
+        case SND_CHEER: {
+            constexpr float DURATION = 2.6f;
+            SynthBuffer buf(DURATION, sampleRate);
+            for (int v = 0; v < 34; ++v) {
+                const float startOffset = randf(0.0f, 0.35f);
+                addCrowdVoice(buf, randf(150, 330), randf(450, 800), randf(900, 1400), startOffset, DURATION - startOffset, randf(0.6f, 1.0f), true);
+            }
+            addCrowdClaps(buf, 0.1f, 2.4f, 28.0f, 0.5f, true);
+            buf.normalize(0.60f);
+            return buf.samples;
+        }
+        case SND_CROWD_LOOP: {
+            constexpr float DURATION = 8.0f;
+            SynthBuffer buf(DURATION, sampleRate);
+            for (int v = 0; v < 28; ++v) {
+                addCrowdVoice(buf, randf(95, 230), randf(350, 750), randf(1000, 2200), 0.0f, DURATION, randf(0.5f, 1.0f), false);
+            }
+            float rumbleState = 0.0f;
+            for (float& sample : buf.samples) {
+                rumbleState += 0.01f * (whiteNoiseSample() - rumbleState);
+                sample += rumbleState * 0.6f;
+            }
+            addCrowdClaps(buf, 0.0f, DURATION, 1.5f, 0.25f, false);
+            crossfadeSeamlessLoop(buf.samples, static_cast<size_t>(0.5f * sampleRate));
+            buf.normalize(0.50f);
+            return buf.samples;
+        }
+        case SND_KO: {
+            SynthBuffer buf(1.6f, sampleRate);
+            addFrequencySweepThump(buf, 120, 38, 3.5f, 1.0f);
+            addFilteredNoiseBurst(buf, 0.05f, 4, 0.7f);
+            buf.normalize(0.95f);
+            return buf.samples;
+        }
+        case SND_UI: {
+            SynthBuffer buf(0.07f, sampleRate);
+            for (size_t i = 0; i < buf.samples.size(); ++i) {
+                const float t = buf.timeAt(i);
+                buf.samples[i] = (std::fmod(t * 880.0f, 1.0f) < 0.5f ? 0.3f : -0.3f) * std::exp(-t * 40.0f);
+            }
+            return buf.samples;
+        }
+        case SND_COUNT: {
+            SynthBuffer buf(0.14f, sampleRate);
+            addDampedSineTone(buf, 420, 38, 0.8f);
+            addFilteredNoiseBurst(buf, 0.5f, 200, 0.4f);
+            buf.normalize(0.70f);
+            return buf.samples;
+        }
+        case SND_BAG: {
+            SynthBuffer buf(0.45f, sampleRate);
+            addFrequencySweepThump(buf, 95, 40, 10, 1.0f);
+            addFilteredNoiseBurst(buf, 0.08f, 25, 0.9f);
+            for (int k = 0; k < 5; ++k) addDampedSineTone(buf, randf(2800, 5200), 14, 0.06f, 0.03f + k * 0.015f);
+            buf.normalize(0.90f);
+            return buf.samples;
+        }
+        case SND_MITT: {
+            SynthBuffer buf(0.14f, sampleRate);
+            addFilteredNoiseBurst(buf, 0.6f, 90, 1.0f, 0.0f, true);
+            addFrequencySweepThump(buf, 320, 180, 45, 0.7f);
+            buf.normalize(0.85f);
+            return buf.samples;
+        }
+        case SND_HEART: {
+            SynthBuffer buf(0.55f, sampleRate);
+            addFrequencySweepThump(buf, 70, 45, 18, 1.0f);
+            addFrequencySweepThump(buf, 65, 42, 20, 0.7f, 0.18f);
+            buf.normalize(0.80f);
+            return buf.samples;
+        }
+        case SND_STEP: {
+            SynthBuffer buf(0.09f, sampleRate);
+            addFrequencySweepThump(buf, 110, 70, 40, 0.8f);
+            addFilteredNoiseBurst(buf, 0.2f, 70, 0.4f);
+            buf.normalize(0.50f);
+            return buf.samples;
+        }
+        default:
+            return std::vector<float>(10, 0.0f);
     }
 }
 
 #ifndef NO_AUDIO
-// ---------------------------------------------------------------------------
-// REPRODUCAO (pool de vozes para tocar varios sons simultaneos)
-// ---------------------------------------------------------------------------
-static ma_engine engine;
-struct Voice { ma_audio_buffer_ref ref; ma_sound sound; bool inUse = false; };
-static const int MAX_VOICES = 32;
-static Voice voices[MAX_VOICES];
-static Voice loopVoice;
+ma_engine audioEngine;
+struct AudioVoice {
+    ma_audio_buffer_ref bufferRef;
+    ma_sound sound;
+    bool inUse = false;
+};
+constexpr int MAX_CONCURRENT_VOICES = 32;
+AudioVoice voicePool[MAX_CONCURRENT_VOICES];
+AudioVoice ambientLoopVoice;
 
-static bool startVoice(Voice& v, SoundId id, float vol, float pitch, bool loop) {
-    if (v.inUse) { ma_sound_uninit(&v.sound); ma_audio_buffer_ref_uninit(&v.ref); v.inUse = false; }
-    const std::vector<float>& b = buffers[id];
-    if (ma_audio_buffer_ref_init(ma_format_f32, 1, b.data(), b.size(), &v.ref) != MA_SUCCESS) return false;
-    v.ref.sampleRate = (ma_uint32)sampleRate;
-    if (ma_sound_init_from_data_source(&engine, &v.ref, MA_SOUND_FLAG_NO_SPATIALIZATION, nullptr, &v.sound) != MA_SUCCESS) {
-        ma_audio_buffer_ref_uninit(&v.ref);
+void releaseVoice(AudioVoice& voice) {
+    if (!voice.inUse) return;
+    ma_sound_uninit(&voice.sound);
+    ma_audio_buffer_ref_uninit(&voice.bufferRef);
+    voice.inUse = false;
+}
+
+bool startAudioVoice(AudioVoice& voice, SoundId id, float volume, float pitch, bool looping) {
+    releaseVoice(voice);
+    const std::vector<float>& pcm = soundBuffers[id];
+    if (ma_audio_buffer_ref_init(ma_format_f32, 1, pcm.data(), pcm.size(), &voice.bufferRef) != MA_SUCCESS) {
         return false;
     }
-    v.inUse = true;
-    ma_sound_set_volume(&v.sound, vol);
-    ma_sound_set_pitch(&v.sound, pitch);
-    ma_sound_set_looping(&v.sound, loop ? MA_TRUE : MA_FALSE);
-    ma_sound_start(&v.sound);
+    voice.bufferRef.sampleRate = static_cast<ma_uint32>(deviceSampleRate);
+
+    if (ma_sound_init_from_data_source(&audioEngine, &voice.bufferRef, MA_SOUND_FLAG_NO_SPATIALIZATION, nullptr, &voice.sound) != MA_SUCCESS) {
+        ma_audio_buffer_ref_uninit(&voice.bufferRef);
+        return false;
+    }
+    voice.inUse = true;
+    ma_sound_set_volume(&voice.sound, volume);
+    ma_sound_set_pitch(&voice.sound, pitch);
+    ma_sound_set_looping(&voice.sound, looping ? MA_TRUE : MA_FALSE);
+    ma_sound_start(&voice.sound);
+    return true;
+}
+
+bool loadOptionalRecording(SoundId id, const char* filePath, float startSeconds, float maxSeconds, float targetPeak, bool isLoop) {
+    ma_decoder_config decodeCfg = ma_decoder_config_init(ma_format_f32, 1, static_cast<ma_uint32>(deviceSampleRate));
+    ma_uint64 totalFrames = 0;
+    void* decodedData = nullptr;
+    if (ma_decode_file(filePath, &decodeCfg, &totalFrames, &decodedData) != MA_SUCCESS || totalFrames == 0) {
+        return false;
+    }
+
+    const float* rawPcm = static_cast<const float*>(decodedData);
+    const size_t firstFrame = std::min<size_t>(static_cast<size_t>(totalFrames) - 1, static_cast<size_t>(startSeconds * deviceSampleRate));
+    const size_t sampleCount = std::min<size_t>(static_cast<size_t>(totalFrames) - firstFrame, static_cast<size_t>(maxSeconds * deviceSampleRate));
+    std::vector<float> clip(rawPcm + firstFrame, rawPcm + firstFrame + sampleCount);
+    ma_free(decodedData, nullptr);
+
+    if (isLoop) {
+        crossfadeSeamlessLoop(clip, std::min(sampleCount / 4, static_cast<size_t>(0.5f * deviceSampleRate)));
+    } else {
+        const size_t fadeOutLen = std::min(sampleCount / 3, static_cast<size_t>(1.0f * deviceSampleRate));
+        for (size_t i = 0; i < fadeOutLen; ++i) {
+            clip[sampleCount - fadeOutLen + i] *= 1.0f - (i / static_cast<float>(fadeOutLen));
+        }
+    }
+
+    normalizePeakAmplitude(clip, targetPeak);
+    soundBuffers[id].swap(clip);
+    std::printf("[audio] gravacao carregada: %s\n", filePath);
     return true;
 }
 #endif
 
-// Gravacoes reais da torcida (opcionais): se o arquivo existir, substitui o
-// som sintetizado. Decodifica para mono float na taxa do dispositivo.
-static bool loadRecording(SoundId id, const char* path, float startSeconds, float maxSeconds, float peak, bool loop) {
-    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 1, (ma_uint32)sampleRate);
-    ma_uint64 frames = 0;
-    void* data = nullptr;
-    if (ma_decode_file(path, &cfg, &frames, &data) != MA_SUCCESS || frames == 0) return false;
-    const float* p = (const float*)data;
-    size_t first = std::min<size_t>((size_t)frames - 1, (size_t)(startSeconds * sampleRate));
-    size_t n = std::min<size_t>((size_t)frames - first, (size_t)(maxSeconds * sampleRate));
-    std::vector<float> s(p + first, p + first + n);
-    ma_free(data, nullptr);
-    if (loop) {   // costura do loop: cruza o final com o inicio
-        size_t fade = std::min(n / 4, (size_t)(0.5f * sampleRate));
-        for (size_t i = 0; i < fade; ++i) {
-            float a = i / (float)fade;
-            s[i] = s[i] * a + s[n - fade + i] * (1 - a);
-        }
-        s.resize(n - fade);
-    } else {      // corta com fade-out
-        size_t fade = std::min(n / 3, (size_t)(1.0f * sampleRate));
-        for (size_t i = 0; i < fade; ++i) s[n - fade + i] *= 1 - i / (float)fade;
-    }
-    float m = 1e-6f;
-    for (float v : s) m = std::max(m, std::fabs(v));
-    for (float& v : s) v = v / m * peak;
-    buffers[id].swap(s);
-    std::printf("[audio] gravacao carregada: %s\n", path);
-    return true;
-}
+} // namespace
 
+// ============================================================================
+//  Interface publica de Audio
+// ============================================================================
 bool init() {
 #ifndef NO_AUDIO
-    if (ma_engine_init(nullptr, &engine) != MA_SUCCESS) {
+    if (ma_engine_init(nullptr, &audioEngine) != MA_SUCCESS) {
         std::printf("[audio] nenhum dispositivo de audio - jogo sem som\n");
         return false;
     }
-    sampleRate = (float)ma_engine_get_sample_rate(&engine);
-    for (int i = 0; i < NUM_SND; ++i) buffers[i] = synth((SoundId)i, sampleRate);
-    // Trechos escolhidos: o miolo constante do ambiente e o pico da comemoracao
-    loadRecording(SND_CROWD_LOOP, "assets/sons/torcida_ambiente.mp3", 14.5f, 15.0f, 0.9f, true);
-    loadRecording(SND_CHEER, "assets/sons/torcida_comemoracao.mp3", 4.6f, 6.0f, 0.95f, false);
-    ok = true;
-    ma_engine_set_volume(&engine, vol[VOL_GERAL]);
-    startVoice(loopVoice, SND_CROWD_LOOP, crowdLevel * vol[VOL_TORCIDA], 1.0f, true);
-    std::printf("[audio] miniaudio iniciado (%d Hz), %d efeitos sintetizados\n", (int)sampleRate, NUM_SND);
+    deviceSampleRate = static_cast<float>(ma_engine_get_sample_rate(&audioEngine));
+    for (int i = 0; i < NUM_SND; ++i) {
+        soundBuffers[i] = synthesizeSoundEffect(static_cast<SoundId>(i), deviceSampleRate);
+    }
+    loadOptionalRecording(SND_CROWD_LOOP, "assets/sons/torcida_ambiente.mp3", 14.5f, 15.0f, 0.90f, true);
+    loadOptionalRecording(SND_CHEER, "assets/sons/torcida_comemoracao.mp3", 4.6f, 6.0f, 0.95f, false);
+
+    engineInitialized = true;
+    ma_engine_set_volume(&audioEngine, channelVolumes[VOL_GERAL]);
+    startAudioVoice(ambientLoopVoice, SND_CROWD_LOOP, ambientCrowdLevel * channelVolumes[VOL_TORCIDA], 1.0f, true);
+    std::printf("[audio] miniaudio iniciado (%d Hz), %d efeitos sintetizados\n", static_cast<int>(deviceSampleRate), NUM_SND);
     return true;
 #else
     return false;
@@ -274,22 +420,23 @@ bool init() {
 
 void shutdown() {
 #ifndef NO_AUDIO
-    if (!ok) return;
-    for (auto& v : voices) if (v.inUse) { ma_sound_uninit(&v.sound); ma_audio_buffer_ref_uninit(&v.ref); }
-    if (loopVoice.inUse) { ma_sound_uninit(&loopVoice.sound); ma_audio_buffer_ref_uninit(&loopVoice.ref); }
-    ma_engine_uninit(&engine);
-    ok = false;
+    if (!engineInitialized) return;
+    for (AudioVoice& voice : voicePool) releaseVoice(voice);
+    releaseVoice(ambientLoopVoice);
+    ma_engine_uninit(&audioEngine);
+    engineInitialized = false;
 #endif
 }
 
 void play(SoundId id, float volume, float pitch) {
 #ifndef NO_AUDIO
-    if (!ok || muted) return;
-    volume *= vol[isCrowd(id) ? VOL_TORCIDA : VOL_EFEITOS];
+    if (!engineInitialized || audioMuted) return;
+    volume *= channelVolumes[isCrowdChannelSound(id) ? VOL_TORCIDA : VOL_EFEITOS];
     if (volume <= 0.001f) return;
-    for (auto& v : voices) {
-        if (!v.inUse || !ma_sound_is_playing(&v.sound)) {
-            startVoice(v, id, volume, pitch, false);
+
+    for (AudioVoice& voice : voicePool) {
+        if (!voice.inUse || !ma_sound_is_playing(&voice.sound)) {
+            startAudioVoice(voice, id, volume, pitch, false);
             return;
         }
     }
@@ -299,30 +446,43 @@ void play(SoundId id, float volume, float pitch) {
 }
 
 void playDelayed(SoundId id, float delay, float volume, float pitch) {
-    delayed.push_back({ id, delay, volume, pitch });
+    scheduledSounds.push_back({ id, delay, volume, pitch });
 }
 
 void update(float dt) {
-    for (size_t i = 0; i < delayed.size();) {
-        delayed[i].t -= dt;
-        if (delayed[i].t <= 0) { play(delayed[i].id, delayed[i].vol, delayed[i].pitch); delayed.erase(delayed.begin() + i); }
-        else ++i;
+    for (size_t i = 0; i < scheduledSounds.size();) {
+        scheduledSounds[i].remainingDelay -= dt;
+        if (scheduledSounds[i].remainingDelay <= 0.0f) {
+            play(scheduledSounds[i].id, scheduledSounds[i].volume, scheduledSounds[i].pitch);
+            scheduledSounds.erase(scheduledSounds.begin() + i);
+        } else {
+            ++i;
+        }
     }
 #ifndef NO_AUDIO
-    if (ok && loopVoice.inUse) ma_sound_set_volume(&loopVoice.sound, muted ? 0.0f : crowdLevel * vol[VOL_TORCIDA]);
+    if (engineInitialized && ambientLoopVoice.inUse) {
+        const float targetVol = audioMuted ? 0.0f : (ambientCrowdLevel * channelVolumes[VOL_TORCIDA]);
+        ma_sound_set_volume(&ambientLoopVoice.sound, targetVol);
+    }
 #endif
 }
 
-void setCrowdLevel(float level) { crowdLevel = clampf(level, 0, 1); }
-void setVolume(VolumeChannel ch, float v) {
-    vol[ch] = clampf(v, 0, 1);
+void setCrowdLevel(float level) {
+    ambientCrowdLevel = clampf(level, 0.0f, 1.0f);
+}
+
+void setVolume(VolumeChannel ch, float val) {
+    channelVolumes[ch] = clampf(val, 0.0f, 1.0f);
 #ifndef NO_AUDIO
-    if (ok && ch == VOL_GERAL) ma_engine_set_volume(&engine, vol[ch]);
+    if (engineInitialized && ch == VOL_GERAL) {
+        ma_engine_set_volume(&audioEngine, channelVolumes[ch]);
+    }
 #endif
 }
-float volume(VolumeChannel ch) { return vol[ch]; }
-void toggleMute() { muted = !muted; }
-bool isMuted() { return muted; }
-bool available() { return ok; }
+
+float volume(VolumeChannel ch) { return channelVolumes[ch]; }
+void toggleMute() { audioMuted = !audioMuted; }
+bool isMuted() { return audioMuted; }
+bool available() { return engineInitialized; }
 
 } // namespace Audio

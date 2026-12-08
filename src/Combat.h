@@ -1,23 +1,23 @@
 // ============================================================================
-//  Combat.h - Resolucao de golpes entre dois lutadores
-//  (colisao luva x guarda/cabeca/tronco e aplicacao de dano)
+//  Combat.h - Deteccao de contato de golpes e resolucao de dano/bloqueio/esquiva
 // ============================================================================
 #pragma once
-#include "Fighter.h"
+
 #include "Collision.h"
+#include "Fighter.h"
 
 enum HitKind { HIT_NONE, HIT_BLOCK, HIT_HEAD, HIT_BODY };
 
 struct HitInfo {
     HitKind kind = HIT_NONE;
     Vec3 point;
-    float t = -1;
+    float t = -1.0f;
 };
 
 struct HitResult {
     HitKind kind = HIT_NONE;
     PunchType type = RETO;
-    float damage = 0;
+    float damage = 0.0f;
     bool counter = false;
     bool perfectBlock = false;
     bool guardBreak = false;
@@ -27,10 +27,14 @@ struct HitResult {
 };
 
 namespace Combat {
-    // Testa o deslocamento da luva neste quadro contra o corpo do defensor
-    HitInfo testPunch(const Fighter& att, int h, const Fighter& def);
-    // Aplica as consequencias de um contato
-    HitResult applyHit(Fighter& att, int h, Fighter& def, const HitInfo& hi);
-    // Golpe que nao acertou nada. Retorna true se foi uma esquiva do defensor.
-    bool applyWhiff(Fighter& att, int h, Fighter& def);
-}
+
+// Testa continuamente o deslocamento da luva no quadro contra guarda, cabeca e tronco
+HitInfo testPunch(const Fighter& attacker, int handIndex, const Fighter& defender);
+
+// Aplica dano, recuo, consumo de estamina, aparada ou quebra de guarda
+HitResult applyHit(Fighter& attacker, int handIndex, Fighter& defender, const HitInfo& hitInfo);
+
+// Aplica penalidade de golpe no vazio e retorna true caso o defensor tenha esquivado
+bool applyWhiff(Fighter& attacker, int handIndex, Fighter& defender);
+
+} // namespace Combat

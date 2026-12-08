@@ -1,12 +1,12 @@
 // ============================================================================
-//  Common.h  -  Utilitarios matematicos usados em todo o projeto
+//  Common.h - Tipos e utilitarios matematicos compartilhados em todo o projeto
 //  Punch Club 3D - Trabalho Final de Computacao Grafica
 // ============================================================================
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <algorithm>
 #include <string>
 
 constexpr float PI = 3.14159265358979f;
@@ -14,64 +14,123 @@ constexpr float DEG2RAD = PI / 180.0f;
 constexpr float RAD2DEG = 180.0f / PI;
 
 // ---------------------------------------------------------------------------
-// Vetor 3D simples
+// Cor RGB linear (componentes em 0..1)
 // ---------------------------------------------------------------------------
-struct Vec3 {
-    float x = 0, y = 0, z = 0;
-    Vec3() {}
-    Vec3(float X, float Y, float Z) : x(X), y(Y), z(Z) {}
-
-    Vec3 operator+(const Vec3& o) const { return Vec3(x + o.x, y + o.y, z + o.z); }
-    Vec3 operator-(const Vec3& o) const { return Vec3(x - o.x, y - o.y, z - o.z); }
-    Vec3 operator*(float s) const { return Vec3(x * s, y * s, z * s); }
-    Vec3 operator/(float s) const { return Vec3(x / s, y / s, z / s); }
-    Vec3 operator-() const { return Vec3(-x, -y, -z); }
-    Vec3& operator+=(const Vec3& o) { x += o.x; y += o.y; z += o.z; return *this; }
-    Vec3& operator-=(const Vec3& o) { x -= o.x; y -= o.y; z -= o.z; return *this; }
-    Vec3& operator*=(float s) { x *= s; y *= s; z *= s; return *this; }
+struct RgbColor {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
 };
 
-inline float dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+// ---------------------------------------------------------------------------
+// Vetor 3D
+// ---------------------------------------------------------------------------
+struct Vec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+
+    constexpr Vec3() = default;
+    constexpr Vec3(float posX, float posY, float posZ) : x(posX), y(posY), z(posZ) {}
+
+    Vec3 operator+(const Vec3& other) const { return Vec3(x + other.x, y + other.y, z + other.z); }
+    Vec3 operator-(const Vec3& other) const { return Vec3(x - other.x, y - other.y, z - other.z); }
+    Vec3 operator*(float scalar) const { return Vec3(x * scalar, y * scalar, z * scalar); }
+    Vec3 operator/(float scalar) const { return Vec3(x / scalar, y / scalar, z / scalar); }
+    Vec3 operator-() const { return Vec3(-x, -y, -z); }
+
+    Vec3& operator+=(const Vec3& other) { x += other.x; y += other.y; z += other.z; return *this; }
+    Vec3& operator-=(const Vec3& other) { x -= other.x; y -= other.y; z -= other.z; return *this; }
+    Vec3& operator*=(float scalar) { x *= scalar; y *= scalar; z *= scalar; return *this; }
+};
+
+inline float dot(const Vec3& a, const Vec3& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
 inline Vec3 cross(const Vec3& a, const Vec3& b) {
-    return Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+    return Vec3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x
+    );
 }
-inline float length(const Vec3& v) { return std::sqrt(dot(v, v)); }
+
+inline float length(const Vec3& v) {
+    return std::sqrt(dot(v, v));
+}
+
 inline Vec3 normalize(const Vec3& v) {
-    float l = length(v);
-    return l > 1e-6f ? v / l : Vec3(0, 0, 0);
+    const float len = length(v);
+    return len > 1e-6f ? (v / len) : Vec3(0.0f, 0.0f, 0.0f);
 }
 
 // ---------------------------------------------------------------------------
-// Funcoes escalares
+// Interpolacao, limites e numeros aleatorios
 // ---------------------------------------------------------------------------
-inline float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
-inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
-inline Vec3 lerp(const Vec3& a, const Vec3& b, float t) { return a + (b - a) * t; }
-inline float signf(float v) { return v < 0 ? -1.0f : 1.0f; }
+inline float clampf(float value, float minVal, float maxVal) {
+    return value < minVal ? minVal : (value > maxVal ? maxVal : value);
+}
 
-inline float randf(float a, float b) { return a + (b - a) * (std::rand() / (float)RAND_MAX); }
-inline int randi(int a, int b) { return a + std::rand() % (b - a + 1); }
-inline bool chance(float p) { return randf(0, 1) < p; }
+inline float lerpf(float start, float end, float factor) {
+    return start + (end - start) * factor;
+}
+
+inline Vec3 lerp(const Vec3& start, const Vec3& end, float factor) {
+    return start + (end - start) * factor;
+}
+
+inline RgbColor lerpColor(const RgbColor& a, const RgbColor& b, float factor) {
+    return { lerpf(a.r, b.r, factor), lerpf(a.g, b.g, factor), lerpf(a.b, b.b, factor) };
+}
+
+inline float signf(float value) {
+    return value < 0.0f ? -1.0f : 1.0f;
+}
+
+inline float randf(float minVal, float maxVal) {
+    return minVal + (maxVal - minVal) * (std::rand() / static_cast<float>(RAND_MAX));
+}
+
+inline int randi(int minVal, int maxVal) {
+    return minVal + std::rand() % (maxVal - minVal + 1);
+}
+
+inline bool chance(float probability) {
+    return randf(0.0f, 1.0f) < probability;
+}
 
 // Aproximacao exponencial independente da taxa de quadros
-inline float approach(float cur, float target, float rate, float dt) {
-    return cur + (target - cur) * (1.0f - std::exp(-rate * dt));
+inline float approach(float current, float target, float rate, float dt) {
+    return current + (target - current) * (1.0f - std::exp(-rate * dt));
 }
-inline Vec3 approach(const Vec3& cur, const Vec3& target, float rate, float dt) {
-    return cur + (target - cur) * (1.0f - std::exp(-rate * dt));
+
+inline Vec3 approach(const Vec3& current, const Vec3& target, float rate, float dt) {
+    return current + (target - current) * (1.0f - std::exp(-rate * dt));
 }
 
 // Curvas de suavizacao (easing)
-inline float easeOutCubic(float t) { t = clampf(t, 0, 1); float u = 1 - t; return 1 - u * u * u; }
-inline float easeInOut(float t) { t = clampf(t, 0, 1); return t * t * (3 - 2 * t); }
-inline float easeOutBack(float t) {
-    t = clampf(t, 0, 1);
-    const float c1 = 1.70158f, c3 = c1 + 1;
-    return 1 + c3 * std::pow(t - 1, 3) + c1 * std::pow(t - 1, 2);
+inline float easeOutCubic(float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    const float inv = 1.0f - t;
+    return 1.0f - inv * inv * inv;
 }
 
-// Curva de Bezier quadratica (usada nas trajetorias dos golpes)
-inline Vec3 bezier2(const Vec3& a, const Vec3& b, const Vec3& c, float t) {
-    float u = 1 - t;
-    return a * (u * u) + b * (2 * u * t) + c * (t * t);
+inline float easeInOut(float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float easeOutBack(float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    constexpr float overshoot = 1.70158f;
+    constexpr float cubicCoeff = overshoot + 1.0f;
+    const float shifted = t - 1.0f;
+    return 1.0f + cubicCoeff * (shifted * shifted * shifted) + overshoot * (shifted * shifted);
+}
+
+// Curva de Bezier quadratica (usada nas trajetorias de ida e volta dos golpes)
+inline Vec3 bezier2(const Vec3& start, const Vec3& control, const Vec3& end, float t) {
+    const float inv = 1.0f - t;
+    return start * (inv * inv) + control * (2.0f * inv * t) + end * (t * t);
 }
