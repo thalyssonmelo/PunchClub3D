@@ -70,7 +70,7 @@ HitResult applyHit(Fighter& att, int h, Fighter& def, const HitInfo& hi) {
         } else if (!zeroDmg) {
             r.damage = dmg * 0.08f;
             def.hp = std::max(1.0f, def.hp - r.damage);
-            def.drainStamina((hd.type == UPPER) ? 14.0f : 4.5f + base * 0.45f);
+            def.drainStamina((hd.type == UPPER) ? 10.0f : 3.5f + base * 0.35f);
             if (def.stamina <= 0) {          // guarda quebrada por cansaco
                 def.stamina = 0;
                 r.guardBreak = true;
@@ -109,14 +109,16 @@ HitResult applyHit(Fighter& att, int h, Fighter& def, const HitInfo& hi) {
         r.critical = hd.counter || dmg >= 11.5f;
     } else {
         def.takeSnap(dir, 1.0f);
-        def.drainStamina(9.0f + att.forca * 0.9f);
-        def.liverTimer = 3.5f;
+        def.drainStamina(6.5f + att.forca * 0.7f);
+        def.liverTimer = 3.0f;
     }
     return r;
 }
 
-bool applyWhiff(Fighter& att, int /*h*/, Fighter& def) {
-    att.drainStamina(3.5f);
+bool applyWhiff(Fighter& att, int h, Fighter& def) {
+    const Hand& hd = att.hands[h];
+    float whiffCost = Fighter::staminaCost(hd.type) * (hd.fury ? 0.50f : 1.0f);
+    att.drainStamina(whiffCost);
     att.exposedTimer = 0.48f;
     if (std::fabs(def.lean) > 0.35f || def.duck > 0.35f) {
         def.counterTimer = 0.72f;

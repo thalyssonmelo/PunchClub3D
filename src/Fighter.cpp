@@ -26,7 +26,7 @@ float Hand::extension() const {
 // ---------------------------------------------------------------------------
 void Fighter::setupStats(float f, float a, float r) {
     forca = f; agilidade = a; resistencia = r;
-    maxHp = 175.0f + resistencia * 14.0f;
+    maxHp = 140.0f + resistencia * 11.2f;
     maxStamina = 75.0f + resistencia * 7.5f;
 }
 
@@ -197,7 +197,7 @@ float Fighter::baseDamage(PunchType t) {
     return d[t];
 }
 float Fighter::staminaCost(PunchType t) {
-    static const float c[NUM_PUNCH] = { 7.0f, 11.0f, 15.0f, 9.0f };
+    static const float c[NUM_PUNCH] = { 2.80f, 4.55f, 6.30f, 3.85f };
     return c[t];
 }
 
@@ -207,7 +207,7 @@ void Fighter::drainStamina(float amount, bool latchExhausted) {
         stamina = 0.0f;
         exhausted = true;
     }
-    staminaDelay = std::max(staminaDelay, 0.45f);
+    staminaDelay = std::max(staminaDelay, 0.15f);
 }
 
 bool Fighter::startPunch(int h, PunchType t, float windupOverride, bool feint) {
@@ -235,7 +235,7 @@ bool Fighter::startPunch(int h, PunchType t, float windupOverride, bool feint) {
     hd.resolved = false;
     hd.id = nextPunchId++;
 
-    float cost = feint ? 3.0f : staminaCost(t) * (hd.fury ? 0.55f : 1.0f);
+    float cost = feint ? 1.05f : staminaCost(t) * (hd.fury ? 0.50f : 1.0f);
     hd.tired = stamina < cost;
     if (hd.tired) hd.dWindup *= 1.35f;
     // Se ja nao tinha folego suficiente para o golpe e zerou, entra em exaustao imediata;
@@ -322,14 +322,14 @@ void Fighter::update(float dt, const Vec3& targetHead, const Vec3& targetBody) {
     snapVel += (snap * -140.0f - snapVel * 14.0f) * dt;
     snap += snapVel * dt;
 
-    // Estamina regenera mais devagar e somente com os bracos livres e apos o atraso de esforco
-    bool busyHands = hands[0].busy() || hands[1].busy();
-    if (!busyHands && staminaDelay <= 0.0f && status == ST_ACTIVE) {
-        float regen = 3.6f + resistencia * 0.55f;
-        if (guardMode != GUARD_NONE) regen *= 0.45f;
-        if (liverTimer > 0) regen *= 0.25f;
+    // Estamina regenera de forma fluida quando nao esta desferindo golpe
+    bool attacking = hands[0].attacking() || hands[1].attacking();
+    if (!attacking && staminaDelay <= 0.0f && status == ST_ACTIVE) {
+        float regen = 7.0f + resistencia * 1.15f;
+        if (guardMode != GUARD_NONE) regen *= 0.60f;
+        if (liverTimer > 0) regen *= 0.35f;
         stamina = std::min(maxStamina, stamina + regen * dt);
-        if (exhausted && stamina >= maxStamina * 0.15f) exhausted = false;
+        if (exhausted && stamina >= maxStamina * 0.12f) exhausted = false;
     }
 
     // Maquina de estados das maos

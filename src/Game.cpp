@@ -312,14 +312,11 @@ void Game::updatePlayerInput(float dt, bool allowPunch) {
     if (!player.canAct()) return;
     bool g = keys[' '];
     bool s = keys['s'];
-    float prevL = player.leanTarget, prevD = player.duckTarget;
     if (g) player.setGuard(s ? GUARD_LOW : GUARD_HIGH);
     else player.setGuard(GUARD_NONE);
+    // Movimentacao / esquiva nao consome estamina
     player.leanTarget = (keys['d'] ? 1.0f : 0.0f) - (keys['a'] ? 1.0f : 0.0f);
     player.duckTarget = (s && !g) ? 1.0f : 0.0f;
-    // Esquivar custa folego (exige gestao de estamina na defesa)
-    if ((prevL == 0 && player.leanTarget != 0) || (prevD == 0 && player.duckTarget != 0))
-        player.drainStamina(3.0f);
 }
 
 void Game::tryBufferedPunches(float /*dt*/, const Vec3& /*tgtHead*/, const Vec3& /*tgtBody*/) {
