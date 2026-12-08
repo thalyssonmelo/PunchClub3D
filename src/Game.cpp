@@ -72,7 +72,7 @@ const Appearance& Game::playerLook() {
     return a;
 }
 const Appearance& Game::coachLook() {
-    static Appearance a = { { 0.45f, 0.30f, 0.20f }, { 0.3f, 0.3f, 0.32f }, { 0.9f, 0.75f, 0.1f }, { 0.8f, 0.1f, 0.1f }, 4, true, 1.15f, true };
+    static Appearance a = { { 0.45f, 0.30f, 0.20f }, { 0.3f, 0.3f, 0.32f }, { 0.22f, 0.20f, 0.22f }, { 0.8f, 0.1f, 0.1f }, 4, true, 1.15f, true };
     return a;
 }
 const Appearance& Game::oppLook() const {
@@ -94,6 +94,77 @@ static const int MITT_COACH_HAND[6] = { 1, 0, 1, 0, 0, 1 };      // mao do trein
 const char* Game::mittLabel(int t) {
     static const char* L[6] = { "JAB (J)", "DIRETO (L)", "GANCHO ESQ (A+J)", "GANCHO DIR (D+L)", "CORPO (S+J/L)", "UPPER (W+J/L)" };
     return (t >= 0 && t < 6) ? L[t] : "";
+}
+
+const char* Game::trainFocusName(TrainFocus f) {
+    switch (f) {
+        case TF_COMPLETE: return "COMPLETO (ATAQUE + DEFESA)";
+        case TF_DEFENSE:  return "SÓ DEFESA (ESQUIVA E BLOQUEIO)";
+        case TF_ATTACK:   return "SÓ ATAQUE (MANOPLAS)";
+        default:          return "";
+    }
+}
+
+const char* Game::drillTitle(DefDrill d) {
+    switch (d) {
+        case DRILL_BLOCK_HIGH: return "BLOQUEIO ALTO (GUARDA ALTA)";
+        case DRILL_SLIP:       return "ESQUIVA LATERAL (INCLINAR)";
+        case DRILL_BLOCK_LOW:  return "BLOQUEIO BAIXO (GUARDA BAIXA)";
+        case DRILL_DUCK:       return "ESQUIVA ABAIXANDO";
+        case DRILL_PARRY:      return "APARAR (BLOQUEIO NO ÚLTIMO INSTANTE)";
+        default:               return "";
+    }
+}
+
+const char* Game::drillCommand(DefDrill d) {
+    switch (d) {
+        case DRILL_BLOCK_HIGH: return "SEGURE [ESPAÇO]";
+        case DRILL_SLIP:       return "SEGURE [A] OU [D]";
+        case DRILL_BLOCK_LOW:  return "SEGURE [ESPAÇO + S]";
+        case DRILL_DUCK:       return "SEGURE [S]";
+        case DRILL_PARRY:      return "APERTE [ESPAÇO] NA ZONA DOURADA!";
+        default:               return "";
+    }
+}
+
+const char* Game::drillExplanation(DefDrill d, PunchType p) {
+    switch (d) {
+        case DRILL_BLOCK_HIGH:
+            return p == GANCHO ? "Luva AMARELA = Gancho na cabeça. Feche a guarda alta para absorver o impacto!"
+                               : "Luva BRANCA = Direto na cabeça. Segure Espaço para proteger o rosto!";
+        case DRILL_SLIP:
+            return p == UPPER ? "Luva VERMELHA = Uppercut! Abaixar (S) NÃO funciona — incline com A ou D!"
+                              : "Luva BRANCA = Direto! Saia da linha inclinando com A ou D para contra-atacar!";
+        case DRILL_BLOCK_LOW:
+            return "Luva AZUL = Golpe no corpo! Guarda alta e esquivas NÃO evitam — use Espaço + S!";
+        case DRILL_DUCK:
+            return p == GANCHO ? "Luva AMARELA = Gancho alto! Abaixe com S para passar por baixo do braço!"
+                               : "Luva BRANCA = Direto alto! Abaixe com S para fazer o soco passar no vazio!";
+        case DRILL_PARRY:
+            return "Luva BRANCA = Direto! Levante a guarda (Espaço) perto do impacto para atordoar e abrir contra-ataque!";
+        default:
+            return "";
+    }
+}
+
+bool Game::isPlayerInDrillPosture() const {
+    if (!coachSwinging) return false;
+    switch (curDrill) {
+        case DRILL_BLOCK_HIGH: return player.guardMode == GUARD_HIGH;
+        case DRILL_BLOCK_LOW:  return player.guardMode == GUARD_LOW;
+        case DRILL_SLIP:       return std::fabs(player.leanTarget) > 0.5f || std::fabs(player.lean) > 0.35f;
+        case DRILL_DUCK:       return (player.duckTarget > 0.5f || player.duck > 0.35f) && player.guardMode == GUARD_NONE;
+        case DRILL_PARRY:      return coachAttackProgress() >= 0.72f && player.guardMode == GUARD_HIGH && player.guardRaisedTime < 0.25f;
+        default:               return false;
+    }
+}
+
+float Game::coachAttackProgress() const {
+    if (!coachSwinging) return 0.0f;
+    const Hand& hd = opp.hands[coachHand];
+    if (hd.phase == HAND_WINDUP) return clampf(hd.t * 0.85f, 0.0f, 0.85f);
+    if (hd.phase == HAND_EXTEND) return clampf(0.85f + hd.t * 0.15f, 0.85f, 1.0f);
+    return 1.0f;
 }
 
 int Game::litMittHand() const { return mittTarget >= 0 ? MITT_COACH_HAND[mittTarget] : -1; }
@@ -529,11 +600,13 @@ void Game::updateKnockdown(float dt) {
 }
 
 // ============================================================================
-//  TREINO EXCLUSIVO COM MANOPLAS
+//  TREINO TATICO COM MANOPLAS (ATAQUE, ESQUIVA, BLOQUEIO, APARAR E CONTRA-ATAQUE)
 // ============================================================================
 void Game::startTraining() {
     trainTime = 0; trainScore = 0; trainHits = 0; trainCombo = 0; trainBest = 0;
+    trainDodges = 0; trainBlocks = 0; trainParries = 0; trainCounters = 0; trainDefCalls = 0;
     trainStarted = false;
+    curDrill = DRILL_NONE; drillSeq = 0; mittIsCounter = false;
     popups.clear(); particles.clear(); messages.clear();
     player = Fighter();
     player.name = "Você";
@@ -552,8 +625,47 @@ void Game::startTraining() {
     opp.mittTarget[0] = opp.local(0.18f, 1.3f, 0.25f);
     opp.mittTarget[1] = opp.local(-0.18f, 1.3f, 0.25f);
     opp.resetForFight();
-    mittTarget = -1; mittCooldown = 0.8f; mittWindow = 1.6f; mittCalls = 0; coachSwinging = false;
+    mittTarget = -1; mittCooldown = 0.7f; mittWindow = 1.7f; mittCalls = 0; coachSwinging = false;
     changeState(GS_TRAIN);
+}
+
+void Game::startCoachDrill() {
+    // Nas primeiras 5 defesas, apresenta didaticamente cada fundamento em ordem; depois varia
+    if (drillSeq < NUM_DRILLS) curDrill = (DefDrill)drillSeq;
+    else curDrill = (DefDrill)randi(0, NUM_DRILLS - 1);
+    drillSeq++;
+    trainDefCalls++;
+
+    switch (curDrill) {
+        case DRILL_BLOCK_HIGH: coachPunch = chance(0.55f) ? RETO : GANCHO; break;
+        case DRILL_SLIP:       coachPunch = chance(0.75f) ? UPPER : RETO; break;
+        case DRILL_BLOCK_LOW:  coachPunch = CORPO; break;
+        case DRILL_DUCK:       coachPunch = chance(0.70f) ? GANCHO : RETO; break;
+        case DRILL_PARRY:      coachPunch = RETO; break;
+        default:               coachPunch = RETO; break;
+    }
+    coachHand = randi(0, 1);
+    coachSwinging = true;
+    mittTarget = -1;
+    mittIsCounter = false;
+    opp.useMitts = false;
+    // Tempo de preparo didatico: mais generoso nas primeiras licoes e gradualmente realista
+    float windup = std::max(0.68f, 0.96f - std::min(8, drillSeq - 1) * 0.032f);
+    opp.startPunch(coachHand, coachPunch, windup);
+    Audio::play(SND_UI, 0.55f, 0.85f);
+}
+
+void Game::spawnCounterMitt() {
+    coachSwinging = false;
+    curDrill = DRILL_NONE;
+    opp.useMitts = true;
+    // Alvo de contra-ataque rapido na altura da cabeca logo apos esquivar ou aparar
+    mittTarget = (player.lean < -0.2f) ? 0 : (player.lean > 0.2f ? 1 : randi(0, 1));
+    mittIsCounter = true;
+    mittTimer = 1.25f;
+    player.counterTimer = 1.25f;
+    setMittPose();
+    Audio::play(SND_UI, 0.6f, 1.3f);
 }
 
 void Game::updateTraining(float dt) {
@@ -564,7 +676,7 @@ void Game::updateTraining(float dt) {
     }
     if (trainStarted) {
         trainTime += dt;
-        if (trainTime >= 30.0f) { finishTraining(); return; }
+        if (trainTime >= TRAIN_LEN) { finishTraining(); return; }
     }
     updateMitts(dt);
 }
@@ -588,13 +700,13 @@ void Game::updateMitts(float dt) {
             mittCooldown -= dt;
             if (mittCooldown <= 0 && trainStarted) {
                 mittCalls++;
-                if (mittCalls % 6 == 0) {
-                    // O treinador testa sua defesa (observe a cor da luva no preparo!)
-                    coachSwinging = true;
-                    opp.useMitts = false;
-                    opp.startPunch(randi(0, 1), (PunchType)randi(0, 3), 0.60f);
+                bool doDefense = (trainFocus == TF_DEFENSE) ||
+                                 (trainFocus == TF_COMPLETE && (mittCalls % 3 == 0));
+                if (doDefense) {
+                    startCoachDrill();
                 } else {
                     mittTarget = randi(0, 5);
+                    mittIsCounter = false;
                     mittTimer = mittWindow;
                     Audio::play(SND_UI, 0.5f);
                 }
@@ -602,36 +714,98 @@ void Game::updateMitts(float dt) {
         } else {
             mittTimer -= dt;
             if (mittTimer <= 0) {
-                trainCombo = 0;
-                addPopup(MITT_POS[mittTarget], "LENTO!", 1, 0.4f, 0.3f);
+                if (!mittIsCounter) {
+                    trainCombo = 0;
+                    addPopup(MITT_POS[mittTarget], "TEMPO ESGOTADO!", 1, 0.4f, 0.3f);
+                } else {
+                    addPopup(MITT_POS[mittTarget], "PERDEU A JANELA!", 1, 0.7f, 0.3f);
+                }
                 mittTarget = -1;
+                mittIsCounter = false;
                 mittCooldown = 0.45f;
             }
         }
     } else {
+        bool spawnCounterAfter = false;
         for (int h = 0; h < 2; ++h) {
             HitInfo hi = Combat::testPunch(opp, h, player);
             if (hi.kind == HIT_NONE) continue;
             opp.hands[h].resolved = true; opp.hands[h].pos = hi.point; opp.beginRetract(h);
             if (hi.kind == HIT_BLOCK) {
-                trainScore += 10; Audio::play(SND_BLOCK, 0.7f);
-                addPopup(hi.point, "BLOQUEOU +10", 0.6f, 0.8f, 1);
+                bool parry = player.guardRaisedTime < 0.22f;
+                trainBlocks++;
+                if (parry) {
+                    trainParries++;
+                    float pts = 35.0f + trainCombo * 2.0f;
+                    trainScore += pts; trainCombo++; trainBest = std::max(trainBest, trainCombo);
+                    Audio::play(SND_PARRY, 0.95f);
+                    hitStop = 0.05f;
+                    addPopup(hi.point, "APAROU PERFEITO! +" + std::to_string((int)pts), 0.35f, 0.9f, 1.0f);
+                    addMessage("APAROU! CONTRA-ATAQUE!", 0.4f, 0.9f, 1.0f, 0.85f, 0.95f);
+                    spawnCounterAfter = (trainFocus != TF_DEFENSE || chance(0.65f));
+                } else {
+                    bool askedBlock = (curDrill == DRILL_BLOCK_HIGH || curDrill == DRILL_BLOCK_LOW);
+                    float pts = askedBlock ? (25.0f + trainCombo * 2.0f) : 14.0f;
+                    trainScore += pts;
+                    if (askedBlock || curDrill == DRILL_PARRY) {
+                        trainCombo++; trainBest = std::max(trainBest, trainCombo);
+                    }
+                    Audio::play(SND_BLOCK, 0.8f);
+                    if (askedBlock) {
+                        addPopup(hi.point, (curDrill == DRILL_BLOCK_LOW ? "GUARDA BAIXA! +" : "GUARDA ALTA! +") + std::to_string((int)pts), 0.5f, 0.95f, 1.0f);
+                    } else if (curDrill == DRILL_PARRY) {
+                        addPopup(hi.point, "BLOQUEOU +" + std::to_string((int)pts), 0.8f, 0.85f, 1.0f);
+                        addMessage("APERTE ESPAÇO MAIS PERTO DO IMPACTO P/ APARAR!", 1.0f, 0.85f, 0.25f, 1.1f, 0.7f);
+                    } else {
+                        addPopup(hi.point, "BLOQUEOU +" + std::to_string((int)pts), 0.8f, 0.85f, 1.0f);
+                        addMessage("BOM BLOQUEIO! TENTE ESQUIVAR NESTE EXERCÍCIO!", 1.0f, 0.85f, 0.25f, 1.0f, 0.7f);
+                    }
+                }
             } else {
-                trainScore = std::max(0.0f, trainScore - 15); trainCombo = 0;
-                shake = 0.2f; redFlash = 0.35f;
+                // Diagnostico didatico preciso explicando POR QUE o golpe acertou
+                trainScore = std::max(0.0f, trainScore - 10.0f);
+                trainCombo = 0;
+                shake = 0.18f; redFlash = 0.32f;
                 Audio::play(SND_MITT, 0.9f, 0.7f);
-                addMessage("AI! LEIA A COR DA LUVA!", 1, 0.3f, 0.3f, 0.8f, 1.0f);
+                std::string diag;
+                if (coachPunch == UPPER && player.duck > 0.3f)
+                    diag = "UPPERCUT ACERTA QUEM ABAIXA! INCLINE COM [A] OU [D]!";
+                else if (coachPunch == CORPO && player.guardMode == GUARD_HIGH)
+                    diag = "GUARDA ALTA NÃO PROTEGE O CORPO! USE [ESPAÇO + S]!";
+                else if (coachPunch == CORPO && (std::fabs(player.lean) > 0.3f || player.duck > 0.3f))
+                    diag = "ESQUIVA NÃO EVITA GOLPE NO CORPO! USE [ESPAÇO + S]!";
+                else if (coachPunch != CORPO && player.guardMode == GUARD_LOW)
+                    diag = "GUARDA BAIXA EXPÕE A CABEÇA! SOLTE O [S]!";
+                else
+                    diag = std::string("ATINGIDO! ") + drillCommand(curDrill);
+                addMessage(diag, 1.0f, 0.35f, 0.3f, 1.35f, 0.72f);
             }
         }
         opp.finishExtends();
-        for (auto& ev : opp.events)
+        for (auto& ev : opp.events) {
             if (ev.type == FighterEvent::WHIFF) {
-                trainScore += 20;
-                addMessage("BOA ESQUIVA! +20", 0.3f, 1, 0.4f, 0.8f, 1.0f);
+                bool slipped = std::fabs(player.lean) > 0.32f;
+                bool ducked = player.duck > 0.32f;
+                trainDodges++;
+                trainCombo++; trainBest = std::max(trainBest, trainCombo);
+                bool exact = (curDrill == DRILL_SLIP && slipped) || (curDrill == DRILL_DUCK && ducked);
+                float pts = (exact ? 25.0f : 18.0f) + trainCombo * 2.0f;
+                trainScore += pts;
+                Audio::play(SND_WHOOSH, 0.5f, 1.25f);
+                if (exact) {
+                    addMessage((slipped ? "ESQUIVA LATERAL! +" : "ESQUIVA ABAIXANDO! +") + std::to_string((int)pts), 0.3f, 1.0f, 0.45f, 0.9f, 0.95f);
+                } else {
+                    addMessage("ESQUIVOU! +" + std::to_string((int)pts), 0.4f, 0.95f, 0.5f, 0.85f, 0.9f);
+                }
+                spawnCounterAfter = true;
             }
+        }
         opp.events.clear();
-        if (!opp.hands[0].busy() && !opp.hands[1].busy()) {
-            coachSwinging = false; opp.useMitts = true; mittCooldown = 0.5f;
+        if (spawnCounterAfter) {
+            for (int k = 0; k < 2; ++k) { opp.hands[k].phase = HAND_IDLE; }
+            spawnCounterMitt();
+        } else if (!opp.hands[0].busy() && !opp.hands[1].busy()) {
+            coachSwinging = false; curDrill = DRILL_NONE; opp.useMitts = true; mittCooldown = 0.55f;
         }
     }
     setMittPose();
@@ -641,7 +815,7 @@ void Game::updateMitts(float dt) {
         for (int h = 0; h < 2; ++h) {
             Hand& hd = player.hands[h];
             if (hd.phase != HAND_EXTEND || hd.resolved) continue;
-            float t = Collision::sweptSphere(hd.prevPos, hd.pos, GLOVE_R, mp, 0.13f);
+            float t = Collision::sweptSphere(hd.prevPos, hd.pos, GLOVE_R, mp, 0.14f);
             if (t < 0) continue;
             hd.resolved = true; hd.pos = lerp(hd.prevPos, hd.pos, t);
             player.beginRetract(h);
@@ -649,18 +823,30 @@ void Game::updateMitts(float dt) {
                 addPopup(mp, "SEM FÔLEGO!", 0.7f, 0.5f, 0.4f);
                 break;
             }
-            bool correct = hd.type == MITT_TYPE[mittTarget] && (MITT_HAND[mittTarget] < 0 || MITT_HAND[mittTarget] == h);
-            float pts = 10.0f + (correct ? 10.0f : 0.0f) + trainCombo * 2.0f;
-            if (trainStarted) {
-                trainScore += pts; trainHits++; trainCombo++;
-                trainBest = std::max(trainBest, trainCombo);
+            if (mittIsCounter) {
+                float pts = 30.0f + trainCombo * 2.0f;
+                if (trainStarted) {
+                    trainScore += pts; trainHits++; trainCounters++; trainCombo++;
+                    trainBest = std::max(trainBest, trainCombo);
+                }
+                Audio::play(SND_MITT, 1.0f, 1.25f);
+                addPopup(mp, "CONTRA-ATAQUE! +" + std::to_string((int)pts), 1.0f, 0.85f, 0.15f);
+                player.counterTimer = 0;
+            } else {
+                bool correct = hd.type == MITT_TYPE[mittTarget] && (MITT_HAND[mittTarget] < 0 || MITT_HAND[mittTarget] == h);
+                float pts = 10.0f + (correct ? 12.0f : 0.0f) + trainCombo * 2.0f;
+                if (trainStarted) {
+                    trainScore += pts; trainHits++; trainCombo++;
+                    trainBest = std::max(trainBest, trainCombo);
+                }
+                Audio::play(SND_MITT, 0.9f, correct ? 1.15f : 0.95f);
+                addPopup(mp, correct ? "PERFEITO +" + std::to_string((int)pts) : "ACERTOU +" + std::to_string((int)pts),
+                         correct ? 0.3f : 1, 1, correct ? 0.4f : 1);
             }
-            Audio::play(SND_MITT, 0.9f, correct ? 1.15f : 0.95f);
-            addPopup(mp, correct ? "PERFEITO +" + std::to_string((int)pts) : "+" + std::to_string((int)pts),
-                     correct ? 0.3f : 1, 1, correct ? 0.4f : 1);
             mittTarget = -1;
-            mittCooldown = randf(0.20f, 0.45f);
-            mittWindow = std::max(0.75f, mittWindow - 0.035f);
+            mittIsCounter = false;
+            mittCooldown = randf(0.25f, 0.50f);
+            mittWindow = std::max(0.85f, mittWindow - 0.03f);
             break;
         }
     }
@@ -669,10 +855,17 @@ void Game::updateMitts(float dt) {
 }
 
 void Game::finishTraining() {
-    int prec = player.thrown > 0 ? (100 * trainHits / player.thrown) : 0;
-    char buf[192];
-    std::snprintf(buf, sizeof buf, "Pontos: %.0f   Acertos: %d   Melhor combo: %d\nGolpes lançados: %d   Precisão nas manoplas: %d%%",
-                  trainScore, trainHits, trainBest, player.thrown, prec);
+    int defOk = trainBlocks + trainDodges;
+    char buf[256];
+    std::snprintf(buf, sizeof buf,
+                  "Pontos: %.0f      Melhor combo: %d\n"
+                  "Manoplas: %d      Contra-ataques: %d\n"
+                  "Defesas certas: %d / %d\n"
+                  "Esquivas: %d   Bloqueios: %d   Aparadas: %d",
+                  trainScore, trainBest,
+                  trainHits, trainCounters,
+                  defOk, trainDefCalls,
+                  trainDodges, trainBlocks, trainParries);
     trainResultText = buf;
     Audio::play(SND_BELL, 0.6f);
     changeState(GS_TRAIN_RESULT);
@@ -821,6 +1014,13 @@ void Game::keyDown(unsigned char k) {
         }
         if (k == 27 || k == 'p') { paused = true; optSel = 0; break; }
         if (k == 'h') hints = !hints;
+        if (k == 9 && state == GS_TRAIN) { // TAB alterna o foco do treino (Completo / So Defesa / So Ataque)
+            trainFocus = (TrainFocus)((trainFocus + 1) % NUM_TRAIN_FOCUS);
+            if (!coachSwinging) { mittTarget = -1; mittIsCounter = false; mittCooldown = 0.25f; }
+            Audio::play(SND_UI, 0.6f);
+            addMessage(std::string("TREINO: ") + trainFocusName(trainFocus), 0.35f, 0.85f, 1.0f, 1.0f, 0.8f);
+            break;
+        }
         if (k == 'j' || k == 'l') {
             int h = (k == 'j') ? 0 : 1;
             if (state == GS_FIGHT && whoDown == 1) {

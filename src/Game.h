@@ -14,6 +14,18 @@ enum GameState {
     GS_RESULT, GS_TRAIN, GS_TRAIN_RESULT, GS_OPTIONS
 };
 
+enum TrainFocus { TF_COMPLETE = 0, TF_DEFENSE, TF_ATTACK, NUM_TRAIN_FOCUS };
+
+enum DefDrill {
+    DRILL_NONE = -1,
+    DRILL_BLOCK_HIGH = 0, // Guarda alta contra golpe na cabeca
+    DRILL_SLIP,           // Esquiva lateral contra uppercut/direto
+    DRILL_BLOCK_LOW,      // Guarda baixa contra golpe no corpo
+    DRILL_DUCK,           // Abaixar contra gancho/direto
+    DRILL_PARRY,          // Aparar (bloqueio perfeito no ultimo instante)
+    NUM_DRILLS
+};
+
 // Aparencia do modelo 3D (modelagem hierarquica feita com primitivas)
 struct Appearance {
     float skin[3], shorts[3], gloves[3], hair[3];
@@ -70,9 +82,17 @@ public:
     float noStamMsgTimer = 0;
     float pendingTKO = -1;
 
-    // Treino exclusivo com manoplas
+    // Treino tatico com manoplas (ataque, esquiva, bloqueio, aparar e contra-ataque)
+    static constexpr float TRAIN_LEN = 45.0f;
+    TrainFocus trainFocus = TF_COMPLETE;
+    DefDrill curDrill = DRILL_NONE;
+    PunchType coachPunch = RETO;
+    int coachHand = 0;
+    int drillSeq = 0;
+    bool mittIsCounter = false;
     float trainTime = 0, trainScore = 0;
     int trainHits = 0, trainCombo = 0, trainBest = 0;
+    int trainDodges = 0, trainBlocks = 0, trainParries = 0, trainCounters = 0, trainDefCalls = 0;
     bool trainStarted = false;
     int mittTarget = -1; float mittTimer = 0, mittWindow = 1.4f, mittCooldown = 0.5f;
     int mittCalls = 0; bool coachSwinging = false;
@@ -113,6 +133,12 @@ public:
     static const Appearance& playerLook();
     static const Appearance& coachLook();
     static const char* mittLabel(int t);
+    static const char* trainFocusName(TrainFocus f);
+    static const char* drillTitle(DefDrill d);
+    static const char* drillCommand(DefDrill d);
+    static const char* drillExplanation(DefDrill d, PunchType p);
+    bool isPlayerInDrillPosture() const;
+    float coachAttackProgress() const; // 0..1 durante o preparo do golpe do treinador
     int litMittHand() const;   // mao do treinador com a manopla acesa (-1 nenhuma)
 
     // ---- efeitos ----
@@ -137,6 +163,8 @@ private:
     void requestPunch(int hand);
 
     void startTraining();
+    void startCoachDrill();
+    void spawnCounterMitt();
     void updateTraining(float dt);
     void updateMitts(float dt);
     void finishTraining();

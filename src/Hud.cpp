@@ -571,8 +571,8 @@ static void helpScreen() {
         "MODOS DE JOGO:\n"
         "  LUTAR: enfrente 5 rivais com IA adaptativa (Markov +\n"
         "     UCB1) que ajusta guarda alta/baixa e esquivas.\n"
-        "  TREINO DE MANOPLAS: aprimore reflexos, combinações\n"
-        "     e leitura das cores das luvas com o treinador.";
+        "  TREINO TÁTICO: pratique manoplas, esquivas, guarda\n"
+        "     alta/baixa, aparadas e contra-ataques (TAB muda foco).";
     textLines(56, H - 138, left, S1, 22, PAPER);
     textLines(W / 2 + 16, H - 138, right, S1, 22, PAPER);
     textC(W / 2, 72, "Enter ou ESC para voltar", S2, GOLD);
@@ -678,54 +678,167 @@ static void resultScreen(const Game& g) {
     if (g.stateTimer > 1 && std::sin(T * 4) > -0.3f) textC(W / 2, 50, "Enter para continuar", S2, PAPER);
 }
 
+static Col punchTelegraphCol(PunchType p) {
+    switch (p) {
+        case RETO:   return PAPER;
+        case GANCHO: return { 1.00f, 0.82f, 0.05f };
+        case UPPER:  return { 1.00f, 0.22f, 0.16f };
+        case CORPO:  return { 0.15f, 0.80f, 1.00f };
+        default:     return PAPER;
+    }
+}
+
+static void trainDefenseGuide(const Game& g) {
+    float gw = 356, gh = 262, gx = W - 24 - gw, gtop = H - 112, gy = gtop - gh;
+    panel(gx, gy, gw, gh, GOLD, 0.92f);
+    text(gx + 18, gtop - 32, "GUIA DE DEFESA (COR DA LUVA)", S1, GOLD);
+
+    struct Row { PunchType p; const char* colorLbl; const char* how; };
+    static const Row rows[4] = {
+        { RETO,   "BRANCO  (Direto)",   "Espaço  |  A/D  |  S" },
+        { GANCHO, "AMARELO (Gancho)",   "Espaço  |  S  |  A/D" },
+        { UPPER,  "VERMELHO (Upper)",   "A ou D  (NÃO use S!)" },
+        { CORPO,  "AZUL    (Corpo)",    "Espaço + S (baixa)" },
+    };
+    for (int i = 0; i < 4; ++i) {
+        float ry = gtop - 52 - i * 50;
+        bool active = g.coachSwinging && g.coachPunch == rows[i].p;
+        Col tc = punchTelegraphCol(rows[i].p);
+        if (active) {
+            rect(gx + 10, ry - 36, gw - 20, 44, mix(PANEL, tc, 0.28f));
+            rect(gx + 10, ry - 36, 6, 44, tc);
+        }
+        // Amostra visual da cor da luva
+        rect(gx + 22 + 2, ry - 26 - 2, 20, 24, INK);
+        rect(gx + 22, ry - 26, 20, 24, tc);
+        text(gx + 52, ry - 10, rows[i].colorLbl, S1, active ? PAPER : MUTED);
+        text(gx + 52, ry - 29, rows[i].how, S1, active ? GOLD : PAPER);
+    }
+}
+
 static void trainHud(const Game& g) {
     const Col accent = { 0.3f, 0.75f, 1.0f };
-    float tw = std::min(W - 48, 1180.0f);
-    panel(W / 2 - tw / 2, H - 96, tw, 80, accent);
-    textC(W / 2, H - 50, "TREINO DE MANOPLAS", S2, GOLD);
-    textC(W / 2, H - 78, "Acerte a manopla AMARELA com o golpe pedido. Quando o treinador atacar, leia a cor da luva e defenda!", S1, PAPER);
+    float tw = std::min(W - 48, 1232.0f), tx0 = W / 2 - tw / 2;
+    panel(tx0, H - 96, tw, 80, accent);
+    text(tx0 + 24, H - 48, "TREINO TÁTICO - ATAQUE, ESQUIVA E BLOQUEIO", S2, GOLD);
+    tag(tx0 + tw - 20, H - 56, std::string("[TAB] ") + Game::trainFocusName(g.trainFocus), S1, accent, INK, 1, true);
+    const char* subTip = g.trainFocus == TF_DEFENSE
+        ? "Modo Defesa: observe a cor da luva do treinador, execute a defesa pedida e aproveite a janela de contra-ataque!"
+        : (g.trainFocus == TF_ATTACK
+            ? "Modo Ataque: acerte a manopla AMARELA com a postura e mão indicadas antes do tempo acabar!"
+            : "Alterne combinações nas manoplas com exercícios guiados de esquiva, guarda alta/baixa, aparar e contra-ataque!");
+    text(tx0 + 24, H - 78, subTip, S1, PAPER);
 
-    // Painel de placar
-    float px = 24, pw = 280, ptop = H - 120, ph = 270, py = ptop - ph;
+    // Painel de placar expandido (ataque + defesa)
+    float px = 24, pw = 290, ptop = H - 112, ph = 334, py = ptop - ph;
     panel(px, py, pw, ph, accent);
-    float left = std::max(0.0f, 30.0f - g.trainTime);
-    text(px + 24, ptop - 36, "TEMPO", S1, MUTED);
-    text(px + 24, ptop - 82, fmt("%.1fs", g.trainStarted ? left : 30.0f), 6, PAPER);
-    text(px + 24, ptop - 112, "PONTOS", S1, MUTED);
-    text(px + 24, ptop - 150, fmt("%.0f", g.trainScore), 5, PAPER);
-    float cwid = tag(px + 24, ptop - 196, "x" + std::to_string(g.trainCombo), S2, GOLD, INK);
-    text(px + 24 + cwid + 14, ptop - 182, "COMBO", S1, PAPER);
-    text(px + 24 + cwid + 14, ptop - 200, "melhor " + std::to_string(g.trainBest), S1, MUTED);
-    text(px + 24, ptop - 228, "ESTAMINA", S1, MUTED);
+    float left = std::max(0.0f, Game::TRAIN_LEN - g.trainTime);
+    text(px + 20, ptop - 34, "TEMPO", S1, MUTED);
+    text(px + 20, ptop - 78, fmt("%.1fs", g.trainStarted ? left : Game::TRAIN_LEN), 5, PAPER);
+    textR(px + pw - 20, ptop - 34, "PONTOS", S1, MUTED);
+    textR(px + pw - 20, ptop - 78, fmt("%.0f", g.trainScore), 5, GOLD);
+
+    float cwid = tag(px + 20, ptop - 124, "x" + std::to_string(g.trainCombo), S2, GOLD, INK);
+    text(px + 20 + cwid + 12, ptop - 110, "COMBO", S1, PAPER);
+    text(px + 20 + cwid + 12, ptop - 128, "melhor " + std::to_string(g.trainBest), S1, MUTED);
+
+    text(px + 20, ptop - 160, "MANOPLAS:", S1, MUTED);
+    textR(px + pw - 20, ptop - 160, std::to_string(g.trainHits) + "  (CA: " + std::to_string(g.trainCounters) + ")", S1, PAPER);
+    text(px + 20, ptop - 184, "ESQUIVAS:", S1, MUTED);
+    textR(px + pw - 20, ptop - 184, std::to_string(g.trainDodges), S1, GREEN);
+    text(px + 20, ptop - 208, "BLOQUEIOS:", S1, MUTED);
+    textR(px + pw - 20, ptop - 208, std::to_string(g.trainBlocks) + "  (Apar.: " + std::to_string(g.trainParries) + ")", S1, { 0.45f, 0.85f, 1.0f });
+
+    text(px + 20, ptop - 242, "ESTAMINA", S1, MUTED);
     Col sc = g.player.isStaminaDepleted() ? RED : Col{ 0.91f, 0.89f, 0.85f };
-    bar(px + 124, ptop - 236, pw - 148, 18, g.player.stamina / g.player.maxStamina, sc);
+    bar(px + 20, ptop - 270, pw - 40, 18, g.player.stamina / g.player.maxStamina, sc);
+    text(px + 20, ptop - 302, "TAB: mudar foco do treino", S1, DIM);
+    text(px + 20, ptop - 320, "Defesas não gastam estamina!", S1, GREEN);
+
+    // Guia visual permanente de leitura das luvas e defesas
+    trainDefenseGuide(g);
 
     if (!g.trainStarted) {
         int c = 3 - (int)g.stateTimer;
         title(W / 2, H / 2 - 40, c > 0 ? std::to_string(c) : "VAI!", 16, PAPER);
     }
 
+    // Chamada de ataque ou contra-ataque na manopla
     if (g.mittTarget >= 0) {
         float sx, sy;
         static const Vec3 P[6] = { Vec3(-0.14f, 1.58f, -0.72f), Vec3(0.14f, 1.58f, -0.72f), Vec3(-0.36f, 1.52f, -0.66f),
                                    Vec3(0.36f, 1.52f, -0.66f), Vec3(0.0f, 1.12f, -0.70f), Vec3(0.0f, 1.32f, -0.62f) };
         if (proj(P[g.mittTarget] + Vec3(0, 0.2f, 0), sx, sy)) {
-            std::string l = Game::mittLabel(g.mittTarget);
+            std::string l = g.mittIsCounter ? "CONTRA-ATAQUE! (J OU L)" : Game::mittLabel(g.mittTarget);
+            Col bg = g.mittIsCounter ? GREEN : GOLD;
             float w = textW(l, S2) + 2 * (S2 * 2 + 2);
-            tag(sx - w / 2, sy, l, S2, GOLD, INK);
+            tag(sx - w / 2, sy, l, S2, bg, INK);
         }
-        bar(W / 2 - 110, 110, 220, 18, g.mittTimer / std::max(0.1f, g.mittWindow), GOLD);
+        float maxT = g.mittIsCounter ? 1.25f : std::max(0.1f, g.mittWindow);
+        bar(W / 2 - 130, 108, 260, 18, g.mittTimer / maxT, g.mittIsCounter ? GREEN : GOLD);
+        if (g.mittIsCounter)
+            textC(W / 2, 84, "Sua defesa abriu a guarda! Golpeie a manopla agora!", S1, GREEN);
     }
+
+    // Painel didatico interativo durante o ataque do treinador
+    if (g.coachSwinging && g.curDrill != DRILL_NONE) {
+        Col tc = punchTelegraphCol(g.coachPunch);
+        bool ok = g.isPlayerInDrillPosture();
+        std::string hdr = std::string("EXERCÍCIO: ") + Game::drillTitle(g.curDrill);
+        float hw = textW(hdr, S1) + 2 * (S1 * 2 + 2);
+        tag(W / 2 - hw / 2, 196, hdr, S1, tc, INK);
+
+        std::string cmd = ok ? "POSTURA CORRETA! MANTENHA!" : Game::drillCommand(g.curDrill);
+        Col cmdBg = ok ? GREEN : GOLD;
+        float cw = textW(cmd, S2) + 2 * (S2 * 2 + 2);
+        tag(W / 2 - cw / 2, 152, cmd, S2, cmdBg, INK);
+
+        textC(W / 2, 128, Game::drillExplanation(g.curDrill, g.coachPunch), S1, PAPER);
+
+        // Barra de progresso do ataque + marcacao visual da janela de APARAR (bloqueio perfeito)
+        float bx = W / 2 - 180, by = 96, bw = 360, bh = 20;
+        float prog = g.coachAttackProgress();
+        bar(bx, by, bw, bh, prog, ok ? GREEN : tc);
+        if (g.curDrill == DRILL_PARRY || g.curDrill == DRILL_BLOCK_HIGH) {
+            float zx = bx + 4 + (bw - 8) * 0.68f, zw = (bw - 8) * 0.18f;
+            rect(zx, by + 2, zw, 3, GOLD);
+            rect(zx, by + bh - 5, zw, 3, GOLD);
+            textC(zx + zw / 2, by - 16, "JANELA DE APARAR", S1, GOLD);
+        }
+    }
+
     crosshair(g);
     if (g.hints) controlsFooter();
 }
 
 static void trainResultScreen(const Game& g) {
     rect(0, 0, W, H, INK, 0.45f);
-    title(W / 2, H - 140, "TREINO CONCLUÍDO", 7, GREEN);
-    panel(W / 2 - 340, H / 2 - 110, 680, 180, GREEN);
-    textLines(W / 2 - 304, H / 2 + 20, g.trainResultText, S2, 34, PAPER);
-    textC(W / 2, 80, "Enter: voltar ao menu      R: treinar novamente", S2, PAPER);
+    title(W / 2, H - 130, "TREINO CONCLUÍDO", 7, GREEN);
+
+    std::vector<std::string> lines;
+    float maxLineW = 0;
+    size_t st = 0;
+    while (st <= g.trainResultText.size()) {
+        size_t e = g.trainResultText.find('\n', st);
+        if (e == std::string::npos) e = g.trainResultText.size();
+        std::string ln = g.trainResultText.substr(st, e - st);
+        maxLineW = std::max(maxLineW, textW(ln, S2));
+        lines.push_back(ln);
+        st = e + 1;
+    }
+
+    float lh = 38.0f;
+    float pw = std::min(W - 64.0f, std::max(680.0f, maxLineW + 96.0f));
+    float ph = 56.0f + (float)lines.size() * lh;
+    float px = std::floor(W / 2 - pw / 2);
+    float py = std::floor(H / 2 - ph / 2 - 10.0f);
+    panel(px, py, pw, ph, GREEN);
+
+    float ty = py + ph - 46.0f;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        textC(W / 2, ty - i * lh, lines[i], S2, i == 0 ? GOLD : PAPER);
+    }
+    textC(W / 2, 76, "Enter: voltar ao menu      R: treinar novamente", S2, PAPER);
 }
 
 // ---------------------------------------------------------------------------
