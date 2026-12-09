@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
     glutInit(&argc, argv);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGBA | GLUT_DEPTH | GLUT_STENCIL);
     glutInitWindowSize(1280, 720);
-    glutCreateWindow("Punch Club 3D - Computacao Grafica");
+    glutCreateWindow("Rock Punch");
 
     std::vector<std::string> automatedScripts;
     parseCommandLineArgs(argc, argv, automatedScripts);
@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
     previousElapsedMs = fpsWindowStartMs = glutGet(GLUT_ELAPSED_TIME);
     glutTimerFunc(TIMER_INTERVAL_MS, onTimer, 0);
 
-    std::printf("Punch Club 3D iniciado. Boa luta!\n");
+    std::printf("Rock Punch iniciado. Boa luta!\n");
     glutMainLoop();
     Audio::shutdown();
     return 0;

@@ -692,14 +692,8 @@ void drawMainMenuScreen(const Game& gameRef) {
     constexpr float LEFT_X = 64.0f;
 
     drawText(LEFT_X, virtualHeight - 72.0f, "TRABALHO FINAL - COMPUTAÇÃO GRÁFICA", FONT_SMALL, COL_MUTED);
-    drawOutlinedTitle(LEFT_X, virtualHeight - 170.0f, "PUNCH", 12, COL_PAPER, 1.0f, false);
-    drawOutlinedTitle(LEFT_X, virtualHeight - 270.0f, "CLUB", 12, COL_PAPER, 1.0f, false);
-
-    const float badgeX = LEFT_X + measureTextWidth("CLUB", 12) + 28.0f;
-    const float badgeW = measureTextWidth("3D", 9) + 36.0f;
-    drawRect(badgeX + 6.0f, virtualHeight - 288.0f, badgeW, 9.0f * 7.0f + 28.0f, COL_INK);
-    drawRect(badgeX, virtualHeight - 282.0f, badgeW, 9.0f * 7.0f + 28.0f, COL_RED);
-    drawText(badgeX + 18.0f, virtualHeight - 268.0f, "3D", 9, COL_INK, 1.0f, false);
+    drawOutlinedTitle(LEFT_X, virtualHeight - 170.0f, "ROCK", 12, COL_PAPER, 1.0f, false);
+    drawOutlinedTitle(LEFT_X, virtualHeight - 270.0f, "PUNCH", 12, COL_PAPER, 1.0f, false);
     drawText(LEFT_X, virtualHeight - 318.0f, "Boxe estratégico em primeira pessoa. Tempo, defesa e precisão.", FONT_SMALL, COL_MUTED);
 
     static constexpr const char* MENU_ITEMS[5] = { "LUTAR", "TREINO DE MANOPLAS", "COMO JOGAR", "OPÇÕES", "SAIR" };

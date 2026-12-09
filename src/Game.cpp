@@ -89,7 +89,7 @@ std::vector<OpponentDef> buildOpponentCatalog() {
                             { 0.45f, 0.25f, 0.12f }, { 0.20f, 0.15f, 0.10f }, 0, true, 1.12f);
     }
     {
-        OpponentDef& o = addOpponent("Rita Furacão", "A Agressiva",
+        OpponentDef& o = addOpponent("Mary Hurricane", "A Agressiva",
             "Pressiona com combinações variadas, esquivas rápidas e boa leitura.",
             4.8f, 5.8f, 5.2f, 0.08f);
         o.p = { 0.76f, 0.66f, 0.36f, 0.18f, 0.46f, 0.52f, 0.30f, 0.12f, 0.74f, { 1.4f, 1.2f, 0.7f, 0.9f } };
@@ -113,7 +113,7 @@ std::vector<OpponentDef> buildOpponentCatalog() {
                             { 0.15f, 0.30f, 0.80f }, { 0.05f, 0.05f, 0.06f }, 1, false, 0.95f);
     }
     {
-        OpponentDef& o = addOpponent("Diabo Loiro", "O Campeão",
+        OpponentDef& o = addOpponent("Mike Thalysson", "O Campeão",
             "Adapta guarda e esquivas aos seus padrões durante a luta com precisão letal.",
             7.5f, 7.8f, 8.2f, 0.22f);
         o.p = { 0.68f, 0.90f, 0.72f, 0.11f, 0.38f, 0.55f, 1.00f, 0.38f, 0.93f, { 1.0f, 1.0f, 1.0f, 1.0f } };

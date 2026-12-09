@@ -218,8 +218,8 @@ RgbImage generateRingCanvasTexture() {
         }
     }
 
-    drawBitmapString(img, static_cast<int>(center) - bitmapStringWidth("PUNCH", 7) / 2, static_cast<int>(center) + 12, 7, "PUNCH", 240, 240, 245);
-    drawBitmapString(img, static_cast<int>(center) - bitmapStringWidth("CLUB 3D", 5) / 2, static_cast<int>(center) - 50, 5, "CLUB 3D", 230, 60, 50);
+    drawBitmapString(img, static_cast<int>(center) - bitmapStringWidth("ROCK", 7) / 2, static_cast<int>(center) + 12, 7, "ROCK", 240, 240, 245);
+    drawBitmapString(img, static_cast<int>(center) - bitmapStringWidth("PUNCH", 5) / 2, static_cast<int>(center) - 50, 5, "PUNCH", 230, 60, 50);
 
     for (int i = 0; i < 25; ++i) {
         img.drawSoftDisc(randf(40, SIZE - 40), randf(40, SIZE - 40), randf(3, 9), 90, 30, 40, 0.18f);
@@ -237,7 +237,7 @@ RgbImage generateRingApronTexture() {
             if (y < 10 || y > 117) img.setPixel(x, y, 230, 200, 60);
         }
     }
-    drawBitmapString(img, 256 - bitmapStringWidth("PUNCH CLUB 3D", 6) / 2, 43, 6, "PUNCH CLUB 3D", 250, 250, 250);
+    drawBitmapString(img, 256 - bitmapStringWidth("ROCK PUNCH", 6) / 2, 43, 6, "ROCK PUNCH", 250, 250, 250);
     return img;
 }
 
